@@ -1,70 +1,90 @@
 use crate::model::ControlView;
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use crate::theme::{accent_a, bold, ACCENT, CARD, LINE_STRONG, MUTED, TEXT};
+use eframe::egui::{self, pos2, vec2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2};
 
 const IMAGE: &[u8] = include_bytes!("../assets/mx-master-3s-graphite.png");
-// Pixel coordinates measured on Logitech's 2500x2160 source image.
-const POINTS: [(f32, f32); 9] = [
-    (0.171, 0.542), // left button
-    (0.108, 0.420), // right button
-    (0.212, 0.407), // middle click
-    (0.404, 0.318), // thumb wheel / mode switch
-    (0.606, 0.519), // forward
-    (0.805, 0.752), // back
-    (0.389, 0.470), // SmartShift
-    (0.617, 0.422), // main wheel up
-    (0.617, 0.422), // main wheel down
-];
-const CROP: (f32, f32, f32, f32) = (0.14, 0.27, 0.85, 0.76);
-fn texture_id() -> egui::Id { egui::Id::new("mx-master-3s-texture") }
+
+// The original 2500 × 2160 PNG contains wide transparent margins. Keep all
+// measurements in the source's pixel space, independent of window size/DPI.
+const SOURCE: Rect = Rect::from_min_max(pos2(370.0, 570.0), pos2(2110.0, 1590.0));
 
 fn texture(ui: &egui::Ui) -> egui::TextureHandle {
-    if let Some(handle) = ui
-        .ctx()
-        .data(|data| data.get_temp::<egui::TextureHandle>(texture_id()))
-    {
+    let id = egui::Id::new("mx-master-3s-graphite");
+    if let Some(handle) = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return handle;
     }
-    let image = image::load_from_memory(IMAGE)
-        .expect("bundled product image")
-        .to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
+    let pixels = image::load_from_memory_with_format(IMAGE, image::ImageFormat::Png)
+        .expect("bundled MX Master 3S PNG")
+        .crop_imm(
+            SOURCE.left() as u32,
+            SOURCE.top() as u32,
+            SOURCE.width() as u32,
+            SOURCE.height() as u32,
+        )
+        .into_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
     let handle = ui.ctx().load_texture(
         "mx-master-3s",
-        egui::ColorImage::from_rgba_unmultiplied(size, &image),
+        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
         egui::TextureOptions::LINEAR,
     );
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(texture_id(), handle.clone()));
+    ui.ctx().data_mut(|d| d.insert_temp(id, handle.clone()));
     handle
 }
 
-fn image_rect(rect: Rect) -> Rect {
-    let area = rect.shrink2(Vec2::new(42.0, 36.0));
-    let aspect = (2500.0 * (CROP.2 - CROP.0)) / (2160.0 * (CROP.3 - CROP.1));
-    let mut size = area.size();
-    if size.x / size.y > aspect {
-        size.x = size.y * aspect;
-    } else {
-        size.y = size.x / aspect;
-    }
-    Rect::from_center_size(area.center(), size)
+fn fit(area: Rect) -> Rect {
+    let scale = (area.width() / SOURCE.width()).min(area.height() / SOURCE.height());
+    Rect::from_center_size(area.center(), SOURCE.size() * scale)
 }
 
-fn point_on(rect: Rect, uv: (f32, f32)) -> Pos2 {
-    let p = Pos2::new(
-        (uv.0 - CROP.min.x) / (CROP.2 - CROP.0),
-        (uv.1 - CROP.min.y) / (CROP.3 - CROP.1),
+fn paint_product(ui: &egui::Ui, target: Rect) {
+    let p = ui.painter();
+    if target.width() > 220.0 {
+        let center = target.center_bottom() + vec2(0.0, target.height() * 0.055);
+        for n in 1..=16 {
+            let k = n as f32 / 16.0;
+            p.add(egui::Shape::ellipse_filled(
+                center,
+                target.size() * vec2(0.44, 0.075) * k.sqrt(),
+                Color32::from_rgba_unmultiplied(38, 41, 63, (4.0 * (1.0 - k)).round() as u8),
+            ));
+        }
+    }
+    p.image(
+        texture(ui).id(),
+        target,
+        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
-    Pos2::new(
-        rect.left() + rect.width() * p.x,
-        rect.top() + rect.height() * p.y,
-    )
 }
 
 pub fn thumbnail(ui: &egui::Ui, rect: Rect) {
-    let target = image_rect(rect);
-    ui.painter()
-        .image(texture(ui).id(), target, Rect::from_min_max(Pos2::new(CROP.0,CROP.1),Pos2::new(CROP.2,CROP.3)), Color32::WHITE);
+    paint_product(ui, fit(rect));
+}
+
+// Slot names are stable when the device reports only a subset of controls.
+// Each leader ends on the physical part, then bends towards the outer margin.
+fn leader(slot: &str, image: Rect) -> Option<[Pos2; 3]> {
+    let (tip, elbow, left) = match slot {
+        "left" => (pos2(690.0, 1315.0), pos2(485.0, 1520.0), true),
+        "right" => (pos2(585.0, 1060.0), pos2(495.0, 1150.0), true),
+        "middle" => (pos2(758.0, 1032.0), pos2(506.0, 780.0), true),
+        "modeshift" => (pos2(1056.0, 796.0), pos2(776.0, 516.0), true),
+        "thumb_up" => (pos2(1434.0, 908.0), pos2(1826.0, 516.0), false),
+        "thumb_down" => (pos2(1456.0, 968.0), pos2(1760.0, 767.0), false),
+        "back" => (pos2(1580.0, 1005.0), pos2(1790.0, 1005.0), false),
+        "forward" => (pos2(1415.0, 1120.0), pos2(1545.0, 1250.0), false),
+        "gesture" => (pos2(1745.0, 1404.0), pos2(1861.0, 1520.0), false),
+        _ => return None,
+    };
+    let map = egui::emath::RectTransform::from_to(SOURCE, image);
+    let elbow = map * elbow;
+    let x = if left {
+        image.left() - 31.0
+    } else {
+        image.right() + 31.0
+    };
+    Some([map * tip, elbow, pos2(x, elbow.y)])
 }
 
 pub fn stage(
@@ -75,72 +95,69 @@ pub fn stage(
     mapped: &[u16],
     show_labels: bool,
 ) -> (Option<u16>, Option<u16>) {
-    thumbnail(ui, rect);
+    let image = fit(rect.shrink2(vec2(56.0, 52.0)));
+    paint_product(ui, image);
     if !show_labels {
         return (None, None);
     }
-    let painter = ui.painter();
+    let p = ui.painter().clone();
     let mut clicked = None;
     let mut hovered = None;
-    let image = image_rect(rect);
-    for (i, control) in controls.iter().take(9).enumerate() {
-        let point = point_on(image, POINTS[i]);
-        let side = (3..=6).contains(&i);
-        let x = if side {
-            rect.left() + 22.0
-        } else {
-            rect.right() - 22.0
+    for (i, control) in controls.iter().enumerate() {
+        let Some([tip, elbow, anchor]) = leader(&control.slot, image) else {
+            continue;
         };
-        let y = rect.top() + 28.0 + i as f32 * 38.0;
-        let anchor = Pos2::new(x, y);
-        let response = ui.interact(
-            Rect::from_center_size(anchor, Vec2::splat(29.0)),
-            ui.id().with(("device-control", control.cid)),
-            Sense::click(),
-        );
+        let response = ui
+            .interact(
+                Rect::from_center_size(anchor, Vec2::splat(38.0)),
+                ui.id().with(("device-control", control.cid)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(&control.name);
         if response.clicked() {
             clicked = Some(control.cid);
         }
         if response.hovered() {
             hovered = Some(control.cid);
         }
-        let mapped_here = mapped.contains(&control.cid);
         let active = selected == Some(control.cid) || response.hovered();
-        let color = if active || mapped_here {
-            Color32::from_rgb(82, 84, 222)
+        let bound = mapped.contains(&control.cid);
+        let line = if active || bound {
+            ACCENT
         } else {
-            Color32::from_rgb(125, 133, 148)
+            Color32::from_rgb(148, 155, 177)
         };
-        let bend = Pos2::new(
-            if side {
-                anchor.x + 20.0
-            } else {
-                anchor.x - 20.0
-            },
-            anchor.y,
+        let stroke = Stroke::new(if active { 2.0 } else { 1.25 }, line);
+        p.add(egui::Shape::line(vec![tip, elbow, anchor], stroke));
+        p.circle(
+            tip,
+            if active { 5.0 } else { 3.8 },
+            if active || bound { ACCENT } else { TEXT },
+            Stroke::new(1.6, CARD),
         );
-        painter.line_segment(
-            [anchor, bend],
-            Stroke::new(if active { 1.8 } else { 1.15 }, color),
-        );
-        painter.line_segment(
-            [bend, point],
-            Stroke::new(if active { 1.8 } else { 1.15 }, color),
-        );
-        painter.circle_filled(point, 4.0, Color32::WHITE);
-        painter.circle_stroke(point, 4.0, Stroke::new(1.3, color));
-        painter.circle_filled(anchor, 11.5, Color32::WHITE);
-        painter.circle_stroke(
+        if active {
+            p.circle_filled(anchor, 22.0, accent_a(34));
+        }
+        p.circle(
             anchor,
-            1.2,
-            Stroke::new(if active { 2.0 } else { 1.2 }, color),
+            15.0,
+            if active || bound { ACCENT } else { CARD },
+            Stroke::new(1.25, if active || bound { ACCENT } else { LINE_STRONG }),
         );
-        painter.text(
+        let fg = if active || bound {
+            CARD
+        } else if control.reserved {
+            MUTED
+        } else {
+            TEXT
+        };
+        p.text(
             anchor,
             egui::Align2::CENTER_CENTER,
             (i + 1).to_string(),
-            crate::theme::bold(12.0),
-            color,
+            bold(13.0),
+            fg,
         );
     }
     (clicked, hovered)
