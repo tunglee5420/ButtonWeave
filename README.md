@@ -2,7 +2,7 @@
 
 面向 **MX Master 3S / MX Master 3S Lite** 的本地 Logi Options+ 替代品。界面使用 **egui / eframe** 原生绘制，HID++ 2.0 通信、快捷键动作、持久化配置都在 Rust 进程中完成，不使用 Electron / WebView，无遥测、无账号、无云同步。
 
-![Logi Mouse 按键配置页示意](docs/screenshot-main.webp)
+![Logi Mouse 按键配置页示意](docs/screenshot-main-current.webp)
 
 以下截图由当前界面的验收窗口生成，鼠标和电量使用演示数据。实体设备状态会根据实际连接和权限显示。
 
@@ -97,7 +97,7 @@
 - 引导弹窗：输入监控 → 蓝牙连接 → 辅助功能（三步）
 - 权限状态实时刷新、离线提示条、运行日志、配置文件路径显示、复制日志
 - “登录时自动启动”开关会让应用在登录后以 `--background` 模式进入菜单栏（写入/删除 `~/Library/LaunchAgents/com.litao.logimouse.plist`，下次登录生效）
-- 界面示意图使用验收窗口的模拟设备数据：按键列表见 `docs/screenshot-main.webp`，双击动作编辑见 `docs/screenshot-edit.webp`，设置页见 `docs/screenshot-settings.webp`
+- 界面示意图使用验收窗口的模拟设备数据：按键列表见 `docs/screenshot-main-current.webp`，双击动作编辑见 `docs/screenshot-edit.webp`，设置页见 `docs/screenshot-settings.webp`
 
 ![双击动作编辑示意](docs/screenshot-edit.webp)
 
@@ -212,7 +212,7 @@ logi-mouse-rs/
 ├── scripts/build-app.sh 编译 release + 打包 .app + ad-hoc codesign
 ├── src/bin/devicecheck.rs  只读状态/恢复诊断工具（开发用；打印 TW 模式、SmartShift、按键 DIVERTED 状态）
 ├── tools/probe.rs       只读 HID++ 设备诊断探针（开发用，不参与发布构建）
-├── docs/screenshot-main.webp
+├── docs/screenshot-main-current.webp
 ├── docs/screenshot-edit.webp
 ├── docs/screenshot-settings.webp
 └── README.md
