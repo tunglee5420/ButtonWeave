@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 pub enum UiCommand {
     Refresh,
-    Connect,
-    SetMapping { cid: u16, action: Action },
-    ClearMapping { cid: u16 },
+    ManualRefresh,
+    SetMapping { cid: u16, action: Action, double: bool },
+    ClearMapping { cid: u16, double: bool },
     RestoreDefaults,
     SetLaunchAtLogin(bool),
     TestAction(Action),
@@ -19,6 +19,7 @@ pub enum UiMessage {
     State(AppStateView),
     Toast { kind: &'static str, message: String },
     BusyDone,
+    RefreshDone,
 }
 
 pub struct Backend {
@@ -75,6 +76,10 @@ fn toast(tx: &Sender<UiMessage>, kind: &'static str, message: impl Into<String>)
     });
 }
 
+fn ui_interactive(ctx: &eframe::egui::Context) -> bool {
+    ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
+}
+
 fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe::egui::Context) {
     let mut engine = Engine::new();
     send_state(&mut engine, &tx);
@@ -89,37 +94,46 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
             Ok(cmd) => {
                 match cmd {
                     UiCommand::Refresh => {
-                        engine.periodic_refresh();
+                        engine.refresh(false);
                         send_state(&mut engine, &tx);
                     }
-                    UiCommand::Connect => {
-                        engine.connect();
+                    UiCommand::ManualRefresh => {
+                        engine.refresh(true);
                         let view = engine.view();
-                        let notice = view.notice.clone();
-                        let connected = view.connected;
+                        let (kind, message) = if !view.permissions.listen_granted {
+                            ("error", "当前应用还未获得输入监控权限。若开关已打开，请退出并重新打开应用。")
+                        } else if !view.connected {
+                            ("error", view.notice.as_deref().unwrap_or("未连接鼠标，请检查蓝牙连接"))
+                        } else if !view.permissions.accessibility {
+                            ("info", "鼠标已连接，发送快捷键还需辅助功能权限")
+                        } else if view.device.as_ref().is_some_and(|d| d.battery.percent.is_none()) {
+                            ("info", "鼠标已连接，暂时无法读取电量")
+                        } else {
+                            ("success", "已刷新设备和权限状态")
+                        };
+                        toast(&tx, kind, message);
                         let _ = tx.send(UiMessage::State(view));
-                        if let Some(n) = notice {
-                            let kind = if connected && n.starts_with("已") { "success" } else { "error" };
-                            toast(&tx, kind, n);
-                        }
+                        let _ = tx.send(UiMessage::RefreshDone);
                     }
-                    UiCommand::SetMapping { cid, action } => {
+                    UiCommand::SetMapping { cid, action, double } => {
                         let label = action.label();
                         let name = engine::control_meta(cid).0;
-                        let result = engine.set_mapping(cid, action);
+                        let result = engine.set_mapping(cid, action, double);
+                        let trigger = if double { "双击" } else if engine::is_thumb_cid(cid) { "" } else { "单击" };
                         send_state(&mut engine, &tx);
                         match result {
-                            Ok(()) => toast(&tx, "success", format!("{name} 已映射为 {label}")),
+                            Ok(()) => toast(&tx, "success", format!("{name}{trigger}已映射为 {label}")),
                             Err(e) => toast(&tx, "error", e),
                         }
                         let _ = tx.send(UiMessage::BusyDone);
                     }
-                    UiCommand::ClearMapping { cid } => {
-                        let name = engine::control_meta(cid).0;
-                        let result = engine.clear_mapping(cid);
-                        send_state(&mut engine, &tx);
+                    UiCommand::ClearMapping { cid, double } => {
+                        let result = engine.clear_mapping(cid, double);
+                        let view = engine.view();
+                        let notice = view.notice.clone();
+                        let _ = tx.send(UiMessage::State(view));
                         match result {
-                            Ok(()) => toast(&tx, "success", format!("{name} 已恢复默认功能")),
+                            Ok(()) => toast(&tx, "success", notice.unwrap_or_else(|| "已清除映射".into())),
                             Err(e) => toast(&tx, "error", e),
                         }
                         let _ = tx.send(UiMessage::BusyDone);
@@ -160,10 +174,16 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if last_periodic.elapsed() >= Duration::from_millis(1900) {
-                    engine.periodic_refresh();
-                    send_state(&mut engine, &tx);
+                    engine.refresh(false);
+                    // Keep the HID connection and battery fresh, but only render
+                    // while the window is actually in front. Forcing a repaint in
+                    // the background made macOS reallocate ~49 MB of GPU buffers
+                    // every 1.9 s just to draw a window nobody is looking at.
+                    if ui_interactive(&ctx) {
+                        send_state(&mut engine, &tx);
+                        ctx.request_repaint();
+                    }
                     last_periodic = Instant::now();
-                    ctx.request_repaint();
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {

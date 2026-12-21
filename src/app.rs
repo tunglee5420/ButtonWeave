@@ -8,12 +8,12 @@ use crate::engine;
 use crate::model::*;
 use crate::permissions;
 use crate::theme::{self, *};
+use crate::tray::{self, Tray, TrayEvent};
 use eframe::egui::{
-    self, pos2, Align, Align2, Button, Color32, Context, CornerRadius, CursorIcon, FontId, Frame,
-    Id, Key, Label, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
-    StrokeKind, TextEdit, TextStyle, Ui, Vec2,
+    self, pos2, Align, Align2, Button, Color32, Context, CornerRadius, CursorIcon, Frame, Id, Key,
+    Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit,
+    Ui, Vec2,
 };
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,9 @@ enum DraftKind {
     Keystroke,
     OpenApp,
     OpenUrl,
+    DoubleClick,
     SmartShift,
+    Scroll,
     None,
 }
 
@@ -38,18 +40,21 @@ struct Draft {
     code: Option<String>,
     modifiers: Vec<String>,
     target: String,
+    scroll_direction: ScrollDirection,
 }
 
 impl Draft {
-    fn from_mapping(mapping: Option<&MappingView>) -> Self {
+    fn from_action(action: Option<&Action>) -> Self {
         let mut d = Draft {
             kind: DraftKind::Keystroke,
             code: None,
             modifiers: Vec::new(),
             target: String::new(),
+            scroll_direction: ScrollDirection::Right,
         };
-        if let Some(m) = mapping {
-            match &m.action {
+        if let Some(action) = action {
+            match action {
+                Action::DoubleClick => d.kind = DraftKind::DoubleClick,
                 Action::Keystroke {
                     code, modifiers, ..
                 } => {
@@ -67,6 +72,10 @@ impl Draft {
                 }
                 Action::ToggleSmartShift => {
                     d.kind = DraftKind::SmartShift;
+                }
+                Action::ScrollHorizontal { direction, .. } => {
+                    d.kind = DraftKind::Scroll;
+                    d.scroll_direction = *direction;
                 }
                 Action::None => {
                     d.kind = DraftKind::None;
@@ -110,7 +119,12 @@ impl Draft {
                     })
                 }
             }
+            DraftKind::DoubleClick => Some(Action::DoubleClick),
             DraftKind::SmartShift => Some(Action::ToggleSmartShift),
+            DraftKind::Scroll => Some(Action::ScrollHorizontal {
+                direction: self.scroll_direction,
+                label: self.scroll_direction.label().to_string(),
+            }),
             DraftKind::None => Some(Action::None),
         }
     }
@@ -124,6 +138,9 @@ struct Toast {
 
 pub struct LogiApp {
     backend: Backend,
+    tray: Option<Tray>,
+    hidden: bool,
+    quitting: bool,
     state: Option<AppStateView>,
     page: Page,
     selected_cid: Option<u16>,
@@ -131,8 +148,12 @@ pub struct LogiApp {
     hovered_row: Option<u16>,
     show_labels: bool,
     draft: Draft,
+    other_draft: Draft,
+    double: bool,
     capturing: bool,
+    key_capture: Option<crate::keytap::KeyCapture>,
     busy: bool,
+    refreshing: bool,
     onboarding_dismissed: bool,
     show_onboarding: bool,
     onboarding_key: String,
@@ -143,20 +164,29 @@ pub struct LogiApp {
 }
 
 impl LogiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, background: bool) -> Self {
         let backend = Backend::spawn(cc.egui_ctx.clone());
         backend.send(UiCommand::Refresh);
-        Self {
+        let tray = Tray::new(cc.egui_ctx.clone());
+        let error = tray.as_ref().err().cloned();
+        let mut app = Self {
             backend,
+            hidden: background && tray.is_ok(),
+            tray: tray.ok(),
+            quitting: false,
             state: None,
             page: Page::Buttons,
             selected_cid: None,
             editing: false,
             hovered_row: None,
             show_labels: true,
-            draft: Draft::from_mapping(None),
+            draft: Draft::from_action(None),
+            other_draft: Draft::from_action(None),
+            double: false,
             capturing: false,
+            key_capture: None,
             busy: false,
+            refreshing: false,
             onboarding_dismissed: false,
             show_onboarding: false,
             onboarding_key: String::new(),
@@ -164,6 +194,53 @@ impl LogiApp {
             toast: None,
             was_focused: false,
             focus_seen: false,
+        };
+        if let Some(error) = error {
+            tray::set_background(false);
+            app.set_toast("error", format!("{error}，关闭窗口将退出应用。"));
+        }
+        app
+    }
+
+    fn handle_window(&mut self, ctx: &Context) {
+        use egui::ViewportCommand as Cmd;
+        let Some(tray) = &self.tray else { return };
+        while let Some(event) = tray.poll() {
+            match event {
+                TrayEvent::Show => {
+                    if self.hidden {
+                        tray::set_background(false);
+                        self.hidden = false;
+                    }
+                    ctx.send_viewport_cmd(Cmd::Visible(true));
+                    ctx.send_viewport_cmd(Cmd::Minimized(false));
+                    ctx.send_viewport_cmd(Cmd::Focus);
+                    self.backend.send(UiCommand::Refresh);
+                }
+                TrayEvent::ToggleLogin => {
+                    self.backend
+                        .send(UiCommand::SetLaunchAtLogin(tray.login_checked()));
+                }
+                TrayEvent::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(Cmd::Close);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(Cmd::CancelClose);
+            self.capturing = false;
+            self.key_capture.take();
+            self.hidden = true;
+            self.was_focused = false;
+            tray::set_background(true);
+            ctx.send_viewport_cmd(Cmd::Visible(false));
+        } else if self.hidden && ctx.cumulative_frame_nr() == 0 {
+            // eframe shows the window after its first paint. Sending this on
+            // every hidden frame would continuously schedule another repaint.
+            ctx.send_viewport_cmd(Cmd::Visible(false));
         }
     }
 
@@ -184,19 +261,23 @@ impl LogiApp {
             match msg {
                 UiMessage::State(state) => self.apply_state(state),
                 UiMessage::Toast { kind, message } => self.set_toast(kind, message),
+                UiMessage::RefreshDone => self.refreshing = false,
                 UiMessage::BusyDone => self.busy = false,
             }
         }
         if let Some(t) = &self.toast {
             if Instant::now() >= t.until {
                 self.toast = None;
-            } else {
+            } else if !self.hidden {
                 ctx.request_repaint_after(Duration::from_millis(80));
             }
         }
     }
 
     fn apply_state(&mut self, next: AppStateView) {
+        if let Some(tray) = &self.tray {
+            tray.set_login(next.settings.launch_at_login);
+        }
         let first = self.state.is_none();
         let ready =
             next.connected && next.permissions.listen_granted && next.permissions.accessibility;
@@ -226,7 +307,26 @@ impl LogiApp {
             self.editing = false;
             self.capturing = false;
             self.hovered_row = None;
-            self.draft = Draft::from_mapping(None);
+            self.draft = Draft::from_action(None);
+            self.other_draft = Draft::from_action(None);
+            self.double = false;
+        }
+        if let Some(cid) = self.selected_cid {
+            let previous = self
+                .state
+                .as_ref()
+                .and_then(|s| s.mappings.iter().find(|m| m.cid == cid));
+            let current = next.mappings.iter().find(|m| m.cid == cid);
+            for (double, draft) in [
+                (self.double, &mut self.draft),
+                (!self.double, &mut self.other_draft),
+            ] {
+                if previous.and_then(|m| mapping_action(m, double)).is_some()
+                    && current.and_then(|m| mapping_action(m, double)).is_none()
+                {
+                    *draft = Draft::from_action(None);
+                }
+            }
         }
         self.state = Some(next);
     }
@@ -238,18 +338,51 @@ impl LogiApp {
             .and_then(|s| s.mappings.iter().find(|m| m.cid == cid));
         self.selected_cid = Some(cid);
         self.editing = true;
-        self.draft = Draft::from_mapping(mapping);
+        self.double = false;
+        self.draft = Draft::from_action(mapping.and_then(|m| mapping_action(m, false)));
+        self.other_draft = Draft::from_action(mapping.and_then(|m| mapping_action(m, true)));
+        if mapping.is_none() && engine::is_thumb_cid(cid) {
+            // Unmapped thumb-wheel directions scroll natively; show the natural
+            // horizontal-scroll option as the starting choice in the editor.
+            self.draft.kind = DraftKind::Scroll;
+            self.draft.scroll_direction = if cid == engine::CID_THUMB_UP {
+                ScrollDirection::Left
+            } else {
+                ScrollDirection::Right
+            };
+        }
         self.capturing = false;
     }
 
     fn handle_capture(&mut self, ctx: &Context) {
         if !self.capturing {
+            self.key_capture.take();
             return;
         }
-        let (events, mods, focused) = ctx.input(|i| (i.events.clone(), i.modifiers, i.focused));
+        let focused = ctx.input(|i| i.focused);
         if !focused {
+            self.capturing = false;
+            self.key_capture.take();
             return;
         }
+
+        if let Some(capture) = self.key_capture.as_ref() {
+            if let Some(key) = capture.try_recv() {
+                if let Some(code) = actions::code_for_keycode(key.keycode) {
+                    self.draft.kind = DraftKind::Keystroke;
+                    self.draft.code = Some(code.to_string());
+                    self.draft.modifiers = modifiers_from_flags(key.flags);
+                    self.draft.target.clear();
+                    self.capturing = false;
+                    self.key_capture.take();
+                }
+            }
+            return;
+        }
+
+        // Keep ordinary key recording available if macOS denies creation of the
+        // system event tap. System-reserved shortcuts need the tap above.
+        let events = ctx.input(|i| i.events.clone());
         for event in events {
             if let egui::Event::Key {
                 key,
@@ -268,8 +401,21 @@ impl LogiApp {
                 }
             }
         }
-        if self.capturing {
-            self.draft.modifiers = modifiers_to_vec(mods);
+    }
+
+    fn start_capture(&mut self) {
+        match crate::keytap::KeyCapture::start() {
+            Ok(capture) => {
+                self.key_capture = Some(capture);
+                self.capturing = true;
+            }
+            Err(error) => {
+                self.capturing = true;
+                self.set_toast(
+                    "warn",
+                    format!("系统级录制不可用，普通按键仍可录入：{error}"),
+                );
+            }
         }
     }
 
@@ -301,11 +447,18 @@ impl LogiApp {
     }
 
     fn refresh(&mut self) {
-        self.backend.send(UiCommand::Refresh);
+        if !self.refreshing {
+            self.refreshing = true;
+            self.backend.send(UiCommand::ManualRefresh);
+        }
     }
 
     pub fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_window(ctx);
         self.poll_backend(ctx);
+        if self.hidden || self.quitting {
+            return;
+        }
         self.handle_capture(ctx);
 
         let focused = ctx.input(|i| i.focused);
@@ -337,33 +490,49 @@ impl LogiApp {
         self.modals_ui(ctx, &state);
         self.toast_ui(ctx);
 
-        if self.capturing {
+        if !self.capturing {
+            self.key_capture.take();
+        }
+        if self.capturing || self.refreshing {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
 }
 
+fn centered_button(ui: &mut Ui, size: Vec2, enabled: bool, button: Button<'_>) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        size,
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            ui.spacing_mut().button_padding = Vec2::new(5.0, 3.0);
+            ui.add_enabled(enabled, button.truncate())
+        },
+    )
+    .inner
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn primary_button(ui: &mut Ui, text: &str, width: f32, enabled: bool) -> egui::Response {
-    let fill = ACCENT;
-    let text_color = ACCENT_DARK;
-    ui.add_enabled(
+    centered_button(
+        ui,
+        Vec2::new(width, 34.0),
         enabled,
-        Button::new(RichText::new(text).font(bold(12.5)).color(text_color))
-            .fill(fill)
+        Button::new(RichText::new(text).font(bold(12.5)).color(ACCENT_DARK))
+            .fill(ACCENT)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(width, 33.0)),
+            .corner_radius(9),
     )
 }
 
 fn ghost_button(ui: &mut Ui, text: &str, width: f32, enabled: bool) -> egui::Response {
-    ui.add_enabled(
+    centered_button(
+        ui,
+        Vec2::new(width, 34.0),
         enabled,
         Button::new(RichText::new(text).font(prop(12.5)).color(TEXT_SOFT))
             .fill(CARD)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(width, 33.0)),
+            .stroke(Stroke::new(1.0, LINE_STRONG))
+            .corner_radius(9),
     )
 }
 
@@ -390,19 +559,20 @@ fn danger_soft_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
     )
 }
 
-fn small_chip(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
-    ui.add(
-        Button::new(RichText::new(text).font(prop(11.5)).color(if active {
-            ACCENT_SOFT
+fn choice_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
+    centered_button(
+        ui,
+        Vec2::new(ui.available_width(), 32.0),
+        true,
+        Button::new(RichText::new(text).font(prop(12.0)).color(if active {
+            ACCENT
         } else {
             TEXT_SOFT
         }))
-        .fill(if active { accent_a(24) } else { FIELD })
-        .stroke(Stroke::new(1.0, if active { accent_a(65) } else { LINE }))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(0.0, 26.0)),
+        .fill(if active { accent_a(22) } else { FIELD })
+        .stroke(Stroke::new(1.0, if active { accent_a(90) } else { LINE }))
+        .corner_radius(8),
     )
-    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn tiny_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
@@ -430,6 +600,18 @@ fn modifiers_to_vec(mods: egui::Modifiers) -> Vec<String> {
         out.push("meta".to_string());
     }
     out
+}
+
+fn modifiers_from_flags(flags: u64) -> Vec<String> {
+    [
+        (1 << 18, "ctrl"),
+        (1 << 19, "alt"),
+        (1 << 17, "shift"),
+        (1 << 20, "meta"),
+    ]
+    .into_iter()
+    .filter_map(|(flag, name)| (flags & flag != 0).then(|| name.to_string()))
+    .collect()
 }
 
 fn egui_key_to_code(key: Key) -> Option<&'static str> {
@@ -629,8 +811,22 @@ fn slot_icon(slot: &str) -> Icon {
     }
 }
 
-fn action_label(action: &Action) -> String {
-    action.label()
+fn mapping_action(mapping: &MappingView, double: bool) -> Option<&Action> {
+    if double {
+        mapping.double_action.as_ref()
+    } else {
+        mapping.single_configured.then_some(&mapping.action)
+    }
+}
+
+fn mapping_label(mapping: &MappingView) -> String {
+    match &mapping.double_action {
+        Some(action) if mapping.single_configured => {
+            format!("单击 {} · 双击 {}", mapping.action.label(), action.label())
+        }
+        Some(action) => format!("双击 {}", action.label()),
+        None => mapping.action.label(),
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

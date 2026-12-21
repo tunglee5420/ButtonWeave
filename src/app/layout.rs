@@ -126,19 +126,31 @@ impl LogiApp {
         }
 
         let refresh =
-            Rect::from_center_size(pos2(nav.right() - inset - 15.0, cy), Vec2::splat(32.0));
+            Rect::from_center_size(pos2(nav.right() - inset - 17.0, cy), Vec2::splat(34.0));
         let response = ui
-            .interact(refresh, ui.id().with("refresh"), Sense::click())
+            .interact(
+                refresh,
+                ui.id().with("refresh"),
+                if self.refreshing {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("重新检测设备与权限");
         if response.hovered() {
             p.rect_filled(refresh, 8, FIELD);
         }
-        icon(&p, refresh.shrink(6.0), Icon::Refresh, TEXT_SOFT, 1.6);
+        if self.refreshing {
+            ui.place(refresh, egui::Spinner::new().size(16.0).color(ACCENT));
+        } else {
+            icon(&p, refresh.shrink(6.0), Icon::Refresh, TEXT_SOFT, 1.6);
+        }
         if response.clicked() {
             self.refresh();
         }
-        let mut right = refresh.left() - 14.0;
+        let mut right = refresh.left() - 16.0;
         if let Some(dev) = state.device.as_ref().filter(|_| state.connected) {
             let b = &dev.battery;
             let value = b
@@ -152,7 +164,7 @@ impl LogiApp {
                 prop(12.5),
                 TEXT_SOFT,
             );
-            let cell = Rect::from_center_size(pos2(text.left() - 17.0, cy), Vec2::new(21.0, 11.0));
+            let cell = Rect::from_center_size(pos2(text.left() - 22.0, cy), Vec2::new(22.0, 12.0));
             p.rect_stroke(cell, 3, Stroke::new(1.2, MUTED), StrokeKind::Inside);
             p.rect_filled(
                 Rect::from_center_size(pos2(cell.right() + 1.7, cy), Vec2::new(1.6, 4.0)),
@@ -164,18 +176,15 @@ impl LogiApp {
                 level.set_width(level.width() * percent.min(100) as f32 / 100.0);
                 p.rect_filled(level, 1, if percent <= 15 { DANGER } else { SUCCESS });
             }
+            let mut battery = cell.union(text);
             if b.charging {
-                icon(
-                    &p,
-                    Rect::from_center_size(cell.center(), Vec2::splat(14.0)),
-                    Icon::Bolt,
-                    TEXT,
-                    1.4,
-                );
+                let bolt = Rect::from_center_size(pos2(cell.left() - 10.0, cy), Vec2::splat(15.0));
+                icon(&p, bolt, Icon::Bolt, SUCCESS, 1.4);
+                battery = battery.union(bolt);
             }
-            ui.interact(cell.union(text), ui.id().with("battery"), Sense::hover())
+            ui.interact(battery, ui.id().with("battery"), Sense::hover())
                 .on_hover_text(&b.status);
-            right = cell.left() - 15.0;
+            right = battery.left() - 15.0;
             p.vline(right, cy - 8.0..=cy + 8.0, Stroke::new(1.0, LINE_STRONG));
             right -= 15.0;
         }
@@ -267,7 +276,7 @@ impl LogiApp {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             if ghost_button(&mut actions, "重新检测", 96.0, !self.busy).clicked() {
-                self.backend.send(UiCommand::Connect);
+                self.refresh();
             }
             if primary_button(&mut actions, "设置向导", 96.0, true).clicked() {
                 self.onboarding_dismissed = false;

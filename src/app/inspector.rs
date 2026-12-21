@@ -1,42 +1,110 @@
 use super::*;
 
 impl LogiApp {
+    fn target_choices(&mut self, ui: &mut Ui, choices: &[(&str, &str)]) {
+        ui.columns(choices.len(), |cols| {
+            for (col, &(label, target)) in cols.iter_mut().zip(choices) {
+                if choice_button(col, label, self.draft.target == target).clicked() {
+                    self.draft.target = target.into();
+                }
+            }
+        });
+    }
+
     fn editor_panel(&mut self, ui: &mut Ui, state: &AppStateView, c: &ControlView) {
-        let mut kind = self.draft.kind;
         let mut apply = false;
         let mut test = false;
         ScrollArea::vertical()
+            .id_salt(("editor", c.cid))
             .max_height(ui.available_height())
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
-                ui.horizontal(|ui| {
-                    for (k, label) in [
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 10.0);
+                // Thumb wheel directions are scroll axes: offer the natural
+                // horizontal-scroll action plus the same custom actions as buttons.
+                let is_thumb = engine::is_thumb_cid(c.cid);
+                if c.manageable && !is_thumb {
+                    ui.columns(2, |cols| {
+                        for (col, (double, label)) in
+                            cols.iter_mut().zip([(false, "单击"), (true, "双击")])
+                        {
+                            if choice_button(col, label, self.double == double).clicked()
+                                && self.double != double
+                            {
+                                self.capturing = false;
+                                self.double = double;
+                                std::mem::swap(&mut self.draft, &mut self.other_draft);
+                            }
+                        }
+                    });
+                    if self.double {
+                        ui.label(
+                            RichText::new("300 毫秒内再按一次触发。仅设置双击时，单击无操作。")
+                                .font(prop(11.0))
+                                .color(MUTED),
+                        );
+                    } else if let Some(mapping) = state
+                        .mappings
+                        .iter()
+                        .find(|m| m.cid == c.cid && m.double_action.is_some())
+                    {
+                        let hint = if mapping.single_configured {
+                            "已设置双击，单击等待 300 毫秒后执行。"
+                        } else {
+                            "当前仅设置了双击，单击无操作。"
+                        };
+                        ui.label(RichText::new(hint).font(prop(11.0)).color(MUTED));
+                    }
+                    ui.separator();
+                }
+                let mut kind = self.draft.kind;
+                let kinds: Vec<(DraftKind, &str)> = if is_thumb {
+                    vec![
+                        (DraftKind::Scroll, "左右滚动"),
                         (DraftKind::Keystroke, "快捷键"),
                         (DraftKind::OpenApp, "打开应用"),
                         (DraftKind::OpenUrl, "打开网址"),
                         (DraftKind::SmartShift, "滚轮阻尼"),
                         (DraftKind::None, "无操作"),
-                    ] {
-                        if small_chip(ui, label, kind == k).clicked() {
-                            kind = k;
-                            self.capturing = false;
+                    ]
+                } else {
+                    vec![
+                        (DraftKind::Keystroke, "快捷键"),
+                        (DraftKind::OpenApp, "打开应用"),
+                        (DraftKind::OpenUrl, "打开网址"),
+                        (DraftKind::SmartShift, "滚轮阻尼"),
+                        (DraftKind::Scroll, "左右滚动"),
+                        (DraftKind::DoubleClick, "双击左键"),
+                        (DraftKind::None, "无操作"),
+                    ]
+                };
+                for row in kinds.chunks(if is_thumb { 3 } else { 4 }) {
+                    ui.columns(row.len(), |cols| {
+                        for (col, (k, label)) in cols.iter_mut().zip(row.iter().copied()) {
+                            if choice_button(col, label, kind == k).clicked() {
+                                kind = k;
+                                self.capturing = false;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 self.draft.kind = kind;
                 match kind {
                     DraftKind::Keystroke => {
                         ui.label(RichText::new("快捷键组合").size(12.0).color(MUTED));
                         let title = if self.capturing {
-                            "按下按键…（点击取消）"
+                            "按下按键…（点击取消）".to_owned()
                         } else if let Some(code) = self.draft.code.as_deref() {
-                            actions::keystroke_label(code, &self.draft.modifiers).leak()
+                            match (code, self.draft.modifiers.as_slice()) {
+                                ("ArrowLeft", [m]) if m == "ctrl" => "Control + ←".to_owned(),
+                                ("ArrowRight", [m]) if m == "ctrl" => "Control + →".to_owned(),
+                                _ => actions::keystroke_label(code, &self.draft.modifiers),
+                            }
                         } else {
-                            "点击录制快捷键"
+                            "点击录制快捷键".to_owned()
                         };
                         if primary_button(
                             ui,
-                            title,
+                            &title,
                             ui.available_width(),
                             !self.busy && c.manageable,
                         )
@@ -45,29 +113,35 @@ impl LogiApp {
                             if self.capturing {
                                 self.capturing = false;
                             } else {
-                                self.capturing = true;
-                                self.draft.code = None;
-                                self.draft.modifiers.clear();
+                                self.start_capture();
                             }
                         }
-                        ui.horizontal(|ui| {
-                            for (label, code, mods) in [
-                                ("复制 ⌘C", "KeyC", vec!["meta"]),
-                                ("粘贴 ⌘V", "KeyV", vec!["meta"]),
-                                ("截图 ⇧⌘4", "Digit4", vec!["meta", "shift"]),
-                                ("聚焦搜索 ⌘Space", "Space", vec!["meta"]),
-                                ("切换应用 ⌘⇥", "Tab", vec!["meta"]),
-                                ("撤销 ⌘Z", "KeyZ", vec!["meta"]),
-                                ("全部窗口 ⌃↑", "ArrowUp", vec!["ctrl"]),
-                            ] {
-                                if small_chip(ui, label, false).clicked() {
-                                    self.draft.code = Some(code.into());
-                                    self.draft.modifiers =
-                                        mods.iter().map(|m| m.to_string()).collect();
-                                    self.capturing = false;
+                        let presets: [(&str, &str, &[&str]); 9] = [
+                            ("复制 ⌘C", "KeyC", &["meta"]),
+                            ("粘贴 ⌘V", "KeyV", &["meta"]),
+                            ("撤销 ⌘Z", "KeyZ", &["meta"]),
+                            ("截图 ⇧⌘4", "Digit4", &["shift", "meta"]),
+                            ("聚焦搜索 ⌘Space", "Space", &["meta"]),
+                            ("切换应用 ⌘⇥", "Tab", &["meta"]),
+                            ("左侧桌面 ⌃←", "ArrowLeft", &["ctrl"]),
+                            ("全部窗口 ⌃↑", "ArrowUp", &["ctrl"]),
+                            ("右侧桌面 ⌃→", "ArrowRight", &["ctrl"]),
+                        ];
+                        for row in presets.chunks(3) {
+                            ui.columns(3, |cols| {
+                                for (col, &(label, code, mods)) in cols.iter_mut().zip(row) {
+                                    let active = !self.capturing
+                                        && self.draft.code.as_deref() == Some(code)
+                                        && self.draft.modifiers == mods;
+                                    if choice_button(col, label, active).clicked() {
+                                        self.draft.code = Some(code.into());
+                                        self.draft.modifiers =
+                                            mods.iter().map(|m| m.to_string()).collect();
+                                        self.capturing = false;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                     DraftKind::OpenApp | DraftKind::OpenUrl => {
                         ui.label(
@@ -80,35 +154,29 @@ impl LogiApp {
                             .color(MUTED),
                         );
                         if kind == DraftKind::OpenApp {
-                            ui.horizontal(|ui| {
-                                for (label, target) in [
+                            self.target_choices(
+                                ui,
+                                &[
                                     ("Safari", "Safari"),
                                     ("邮件", "Mail"),
                                     ("访达", "Finder"),
                                     ("终端", "Terminal"),
-                                ] {
-                                    if small_chip(ui, label, self.draft.target == target).clicked()
-                                    {
-                                        self.draft.target = target.into();
-                                    }
-                                }
-                            });
+                                ],
+                            );
                         } else {
-                            ui.horizontal(|ui| {
-                                for (label, target) in [
+                            self.target_choices(
+                                ui,
+                                &[
                                     ("OpenAI", "https://openai.com"),
                                     ("搜索", "https://google.com"),
                                     ("邮件", "mailto:"),
-                                ] {
-                                    if small_chip(ui, label, self.draft.target == target).clicked()
-                                    {
-                                        self.draft.target = target.into();
-                                    }
-                                }
-                            });
+                                ],
+                            );
                         }
                         ui.add(
                             TextEdit::singleline(&mut self.draft.target)
+                                .margin(Margin::symmetric(10, 7))
+                                .vertical_align(Align::Center)
                                 .hint_text(if kind == DraftKind::OpenApp {
                                     "例如 Safari"
                                 } else {
@@ -117,11 +185,42 @@ impl LogiApp {
                                 .desired_width(f32::INFINITY),
                         );
                     }
+                    DraftKind::DoubleClick => {
+                        ui.label(
+                            RichText::new("应用后，触发此按键会在指针位置双击鼠标左键。")
+                                .font(prop(12.0))
+                                .color(MUTED),
+                        );
+                    }
                     DraftKind::SmartShift => {
                         ui.label(
                             RichText::new("切换主滚轮的棘轮与自由滚动模式。")
                                 .size(12.0)
                                 .color(MUTED),
+                        );
+                    }
+                    DraftKind::Scroll => {
+                        ui.label(RichText::new("滚动方向").size(12.0).color(MUTED));
+                        ui.columns(2, |cols| {
+                            for (col, (dir, label)) in cols.iter_mut().zip([
+                                (ScrollDirection::Left, "← 向左滚动"),
+                                (ScrollDirection::Right, "→ 向右滚动"),
+                            ]) {
+                                if choice_button(col, label, self.draft.scroll_direction == dir)
+                                    .clicked()
+                                {
+                                    self.draft.scroll_direction = dir;
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(if is_thumb {
+                                "映射后拨动此方向将向对应方向滚动页面或列表，连续滚动跟随拨动速度。"
+                            } else {
+                                "映射后每次按下按键会向对应方向滚动一段距离。"
+                            })
+                            .size(12.0)
+                            .color(MUTED),
                         );
                     }
                     DraftKind::None => {
@@ -143,19 +242,45 @@ impl LogiApp {
                         .color(MUTED),
                     );
                 }
-                if kind == DraftKind::Keystroke
-                    && (!state.permissions.listen_granted || !state.permissions.accessibility)
+                if matches!(
+                    kind,
+                    DraftKind::Keystroke | DraftKind::DoubleClick | DraftKind::Scroll
+                ) && c.manageable
                 {
-                    ui.label(
-                        RichText::new("需要输入监控与辅助功能权限才能应用按键映射。")
+                    let access = &state.permissions;
+                    if !access.listen_granted || !access.accessibility {
+                        ui.label(
+                            RichText::new("此动作需要输入监控和辅助功能权限。")
+                                .size(11.0)
+                                .color(WARN),
+                        );
+                    } else if !access.post_events {
+                        ui.label(
+                            RichText::new(
+                                "macOS 尚未允许发送事件，请确认辅助功能授权后重启 Logi Mouse。",
+                            )
                             .size(11.0)
-                            .color(MUTED),
-                    );
+                            .color(WARN),
+                        );
+                    }
                 }
                 ui.horizontal(|ui| {
-                    let enabled = !self.busy && c.manageable && self.draft.action().is_some();
-                    test = ghost_button(ui, "测试", 68.0, enabled).clicked();
-                    apply = primary_button(ui, "应用", ui.available_width(), enabled).clicked();
+                    let enabled = !self.busy
+                        && !self.capturing
+                        && c.manageable
+                        && self.draft.action().is_some();
+                    // A simulated double click here would click the test button itself.
+                    if kind != DraftKind::DoubleClick {
+                        test = ghost_button(ui, "测试", 68.0, enabled).clicked();
+                    }
+                    let label = if self.double {
+                        "应用双击"
+                    } else if is_thumb {
+                        "应用"
+                    } else {
+                        "应用单击"
+                    };
+                    apply = primary_button(ui, label, ui.available_width(), enabled).clicked();
                 });
             });
         if test {
@@ -169,6 +294,7 @@ impl LogiApp {
                 self.backend.send(UiCommand::SetMapping {
                     cid: c.cid,
                     action: a,
+                    double: self.double,
                 });
             }
         }
@@ -191,7 +317,7 @@ impl LogiApp {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(20.0)));
         let mut hovered = None;
         if !state.connected {
-            inner.heading("按键与滚轮");
+            inner.label(RichText::new("按键与滚轮").size(18.0).strong().color(TEXT));
             inner.add_space(18.0);
             inner.label(RichText::new("尚未连接鼠标").size(15.0).color(TEXT));
             inner.label(
@@ -201,7 +327,8 @@ impl LogiApp {
             );
             inner.add_space(12.0);
             if primary_button(&mut inner, "打开设置向导", 150.0, true).clicked() {
-                self.page = Page::Settings;
+                self.onboarding_dismissed = false;
+                self.show_onboarding = true;
             }
             return None;
         }
@@ -217,92 +344,155 @@ impl LogiApp {
                 });
             });
             inner.add_space(12.0);
-            ScrollArea::vertical().show(&mut inner, |ui| {
-                for (i, c) in controls.iter().enumerate() {
-                    let (r, response) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
-                    if response.hovered() {
-                        hovered = Some(c.cid);
-                    }
-                    let selected = self.selected_cid == Some(c.cid);
-                    if selected {
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(9), accent_a(20));
-                    } else if response.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(9), FIELD);
-                    }
-                    let p = ui.painter();
-                    p.circle_filled(
-                        pos2(r.left() + 18.0, r.center().y),
-                        11.0,
-                        if selected { ACCENT } else { FIELD },
-                    );
-                    p.text(
-                        pos2(r.left() + 18.0, r.center().y),
-                        Align2::CENTER_CENTER,
-                        format!("{}", i + 1),
-                        prop(11.0),
-                        if selected { ACCENT_DARK } else { MUTED },
-                    );
-                    p.text(
-                        pos2(r.left() + 39.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        &c.name,
-                        prop(13.5),
-                        TEXT,
-                    );
-                    p.text(
-                        pos2(r.right() - 25.0, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        state
-                            .mappings
-                            .iter()
-                            .find(|m| m.cid == c.cid)
-                            .map(|m| action_label(&m.action))
-                            .unwrap_or_else(|| "系统默认".into()),
-                        prop(12.0),
-                        if state.mappings.iter().any(|m| m.cid == c.cid) {
-                            ACCENT
-                        } else {
-                            MUTED
-                        },
-                    );
-                    p.text(
-                        pos2(r.right() - 7.0, r.center().y),
-                        Align2::RIGHT_CENTER,
-                        "›",
-                        prop(18.0),
-                        MUTED,
-                    );
-                    if response.clicked() {
-                        self.select_control(c.cid);
-                    }
-                    if i + 1 < controls.len() {
-                        ui.painter().line_segment(
-                            [
-                                pos2(r.left() + 38.0, r.bottom()),
-                                pos2(r.right(), r.bottom()),
-                            ],
-                            Stroke::new(0.5, LINE),
+            let row_height = (inner.available_height() / controls.len().max(1) as f32)
+                .floor()
+                .clamp(44.0, 60.0);
+            ScrollArea::vertical()
+                .id_salt("controls")
+                .show(&mut inner, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, c) in controls.iter().enumerate() {
+                        let (r, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_height),
+                            Sense::click(),
                         );
-                    }
-                }
-            });
-        } else if let Some(c) = controls.iter().find(|c| Some(c.cid) == self.selected_cid) {
-            inner.horizontal(|ui| {
-                if ghost_button(ui, "‹ 返回按键列表", 145.0, true).clicked() {
-                    self.editing = false;
-                }
-            });
-            inner.horizontal(|ui| {
-                ui.label(RichText::new(&c.name).size(18.0).strong().color(TEXT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_chip(ui, "恢复默认", false).clicked() {
-                        self.backend.send(UiCommand::ClearMapping { cid: c.cid });
+                        if response.hovered() {
+                            hovered = Some(c.cid);
+                        }
+                        let selected = self.selected_cid == Some(c.cid);
+                        if selected {
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(9), accent_a(20));
+                        } else if response.hovered() {
+                            ui.painter().rect_filled(r, CornerRadius::same(9), FIELD);
+                        }
+                        let p = ui.painter();
+                        p.circle_filled(
+                            pos2(r.left() + 18.0, r.center().y),
+                            11.0,
+                            if selected { ACCENT } else { FIELD },
+                        );
+                        p.text(
+                            pos2(r.left() + 18.0, r.center().y),
+                            Align2::CENTER_CENTER,
+                            format!("{}", i + 1),
+                            prop(11.0),
+                            if selected { ACCENT_DARK } else { MUTED },
+                        );
+                        let name = p.text(
+                            pos2(r.left() + 39.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            &c.name,
+                            prop(13.5),
+                            TEXT,
+                        );
+                        let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
+                        let label = mapping
+                            .map(mapping_label)
+                            .unwrap_or_else(|| "系统默认".into());
+                        let value = Rect::from_min_max(
+                            pos2(name.right() + 10.0, r.top()),
+                            pos2(r.right() - 25.0, r.bottom()),
+                        );
+                        let color = if mapping.is_some() { ACCENT } else { MUTED };
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            label.clone(),
+                            prop(12.0),
+                            color,
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(value.width());
+                        let galley = p.layout_job(job);
+                        if galley.elided {
+                            response.clone().on_hover_text(label);
+                        }
+                        p.galley(
+                            value.right_center()
+                                - Vec2::new(galley.size().x, galley.size().y / 2.0),
+                            galley,
+                            color,
+                        );
+                        p.text(
+                            pos2(r.right() - 7.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            "›",
+                            prop(18.0),
+                            MUTED,
+                        );
+                        if response.clicked() {
+                            self.select_control(c.cid);
+                        }
+                        if i + 1 < controls.len() {
+                            ui.painter().line_segment(
+                                [
+                                    pos2(r.left() + 38.0, r.bottom()),
+                                    pos2(r.right(), r.bottom()),
+                                ],
+                                Stroke::new(0.5, LINE),
+                            );
+                        }
                     }
                 });
-            });
+        } else if let Some(c) = controls.iter().find(|c| Some(c.cid) == self.selected_cid) {
+            let button_size = Vec2::new(86.0, 34.0);
+            let button = |label: &str| {
+                Button::new(RichText::new(label).font(prop(12.0)).color(TEXT_SOFT))
+                    .fill(FIELD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(8)
+            };
+            let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
+            let reset_text = if self.double {
+                "清除双击"
+            } else if mapping.is_some_and(|m| m.double_action.is_some()) {
+                "清除单击"
+            } else {
+                "恢复默认"
+            };
+            let (back, reset) = inner
+                .horizontal(|ui| {
+                    let back = centered_button(ui, button_size, true, button("返回列表"));
+                    let space = ui.available_width() - button_size.x - ui.spacing().item_spacing.x;
+                    let (title, _) =
+                        ui.allocate_exact_size(Vec2::new(space, button_size.y), Sense::hover());
+                    ui.painter().text(
+                        title.center(),
+                        Align2::CENTER_CENTER,
+                        &c.name,
+                        bold(16.0),
+                        TEXT,
+                    );
+                    let reset = centered_button(
+                        ui,
+                        button_size,
+                        c.manageable && !self.busy,
+                        button(reset_text),
+                    );
+                    (back.clicked(), reset.clicked())
+                })
+                .inner;
+            if back {
+                self.editing = false;
+                self.capturing = false;
+                return None;
+            }
+            if reset {
+                self.capturing = false;
+                if mapping
+                    .and_then(|m| mapping_action(m, self.double))
+                    .is_some()
+                {
+                    self.busy = true;
+                    self.backend.send(UiCommand::ClearMapping {
+                        cid: c.cid,
+                        double: self.double,
+                    });
+                } else {
+                    self.draft = Draft::from_action(None);
+                }
+            }
+            inner.add_space(4.0);
             inner.separator();
+            inner.add_space(4.0);
             self.editor_panel(&mut inner, state, c);
         }
         hovered.or(hovered_cid.filter(|cid| controls.iter().any(|c| c.cid == *cid)))

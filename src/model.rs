@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ScrollDirection {
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScrollDirection::Left => "向左滚动",
+            ScrollDirection::Right => "向右滚动",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Action {
@@ -24,6 +40,15 @@ pub enum Action {
     /// Toggle the main wheel between ratchet (damped) and free-spinning mode
     /// using the mouse's SMART_SHIFT feature.
     ToggleSmartShift,
+    /// Scroll the page or list horizontally. On a thumb-wheel direction the
+    /// scroll is continuous (one synthesized horizontal scroll per HID++ delta);
+    /// on a regular button each press scrolls a fixed number of lines.
+    ScrollHorizontal {
+        direction: ScrollDirection,
+        #[serde(default)]
+        label: String,
+    },
+    DoubleClick,
     None,
 }
 
@@ -40,6 +65,8 @@ impl Action {
             Action::OpenApp { target, .. } => format!("打开 {target}"),
             Action::OpenUrl { target, .. } => format!("打开 {target}"),
             Action::ToggleSmartShift => "切换主滚轮阻尼".to_string(),
+            Action::ScrollHorizontal { direction, .. } => direction.label().to_string(),
+            Action::DoubleClick => "双击左键".to_string(),
             Action::None => "无操作".to_string(),
         }
     }
@@ -48,6 +75,11 @@ impl Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MappingRecord {
     pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_action: Option<Action>,
+    /// A double-only mapping stores a no-op placeholder in `action`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_only: bool,
     #[serde(default)]
     pub original_mapping_flags: Option<u16>,
     #[serde(default)]
@@ -134,6 +166,8 @@ pub struct MappingView {
     pub role: String,
     pub slot: String,
     pub action: Action,
+    pub double_action: Option<Action>,
+    pub single_configured: bool,
     pub active: bool,
     pub error: Option<String>,
 }

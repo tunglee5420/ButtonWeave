@@ -49,54 +49,108 @@ pub fn accent_a(a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(82, 84, 222, a)
 }
 
+/// Read a font file once and leak it as a `'static` slice.
+///
+/// epaint parses `Cow::Borrowed` bytes in place, while `Cow::Owned` bytes are
+/// cloned once per parsed font (`ab_glyph_font_from_font_data`). Leaking the
+/// buffer keeps a single copy that every font entry can borrow.
+fn load_font_bytes(path: &str) -> Option<&'static [u8]> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| &*Box::leak(bytes.into_boxed_slice()))
+}
+
+fn add_font(
+    fonts: &mut FontDefinitions,
+    name: &str,
+    bytes: &'static [u8],
+    index: u32,
+    y_offset_factor: f32,
+) {
+    let data = FontData {
+        font: Cow::Borrowed(bytes),
+        index,
+        tweak: egui::FontTweak {
+            y_offset_factor,
+            ..Default::default()
+        },
+    };
+    fonts.font_data.insert(name.to_string(), Arc::new(data));
+}
+
+/// Load `path` as a font entry. Returns whether it succeeded.
+fn add_path(fonts: &mut FontDefinitions, name: &str, path: &str, index: u32) -> bool {
+    match load_font_bytes(path) {
+        Some(bytes) => {
+            // Hiragino's glyphs sit above the centre of its line box.
+            let y_offset_factor = if path.ends_with("Hiragino Sans GB.ttc") {
+                0.15
+            } else {
+                0.0
+            };
+            add_font(fonts, name, bytes, index, y_offset_factor);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn setup(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    let mut ok = |name: &str, path: &str, index: u32| -> bool {
-        if let Ok(bytes) = fs::read(path) {
-            let data = FontData {
-                font: Cow::Owned(bytes),
-                index,
-                tweak: Default::default(),
-            };
-            fonts.font_data.insert(name.to_string(), Arc::new(data));
-            true
-        } else {
-            false
-        }
-    };
-    let latin = ok(
+    let latin = add_path(
+        &mut fonts,
         "lm_latin",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         0,
     );
-    let latin_bold = ok(
+    let latin_bold = add_path(
+        &mut fonts,
         "lm_latin_bold",
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         0,
     );
-    let mut cjk = ok("lm_cjk", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0);
-    if !cjk {
-        cjk = ok("lm_cjk", "/System/Library/Fonts/STHeiti Light.ttc", 0);
-    }
-    if !cjk {
-        cjk = ok(
-            "lm_cjk",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            0,
-        );
-    }
-    let mut cjk_bold = ok(
-        "lm_cjk_bold",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        1,
+    // Hiragino Sans GB is a ~22 MB TTC with four faces. Read it once and share
+    // the same buffer between the regular (face 0) and bold (face 1) entries;
+    // reading the path twice would keep two separate 22 MB copies alive.
+    let (cjk, cjk_bold) = match load_font_bytes("/System/Library/Fonts/Hiragino Sans GB.ttc") {
+        Some(bytes) => {
+            add_font(&mut fonts, "lm_cjk", bytes, 0, 0.15);
+            add_font(&mut fonts, "lm_cjk_bold", bytes, 1, 0.15);
+            (true, true)
+        }
+        None => {
+            let mut cjk = add_path(&mut fonts, "lm_cjk", "/System/Library/Fonts/STHeiti Light.ttc", 0);
+            if !cjk {
+                cjk = add_path(
+                    &mut fonts,
+                    "lm_cjk",
+                    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                    0,
+                );
+            }
+            let mut cjk_bold = add_path(
+                &mut fonts,
+                "lm_cjk_bold",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                0,
+            );
+            if !cjk_bold {
+                cjk_bold = add_path(
+                    &mut fonts,
+                    "lm_cjk_bold",
+                    "/System/Library/Fonts/STHeiti Light.ttc",
+                    0,
+                );
+            }
+            (cjk, cjk_bold)
+        }
+    };
+    let symbols = add_path(
+        &mut fonts,
+        "lm_symbols",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        0,
     );
-    if !cjk_bold {
-        cjk_bold = ok("lm_cjk_bold", "/System/Library/Fonts/STHeiti Medium.ttc", 0);
-    }
-    if !cjk_bold {
-        cjk_bold = ok("lm_cjk_bold", "/System/Library/Fonts/STHeiti Light.ttc", 0);
-    }
-    let symbols = ok("lm_symbols", "/System/Library/Fonts/Apple Symbols.ttf", 0);
 
     if latin || cjk {
         let fam = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -147,7 +201,7 @@ pub fn setup(ctx: &Context) {
 
     let mut visuals = Visuals::light();
     visuals.panel_fill = BG;
-    visuals.window_fill = Color32::from_rgb(20, 24, 27);
+    visuals.window_fill = CARD;
     visuals.window_stroke = Stroke::new(1.0, LINE_STRONG);
     visuals.override_text_color = Some(TEXT);
     visuals.extreme_bg_color = FIELD;
@@ -266,8 +320,9 @@ pub fn icon(painter: &Painter, rect: Rect, which: Icon, color: Color32, width: f
             painter.circle_stroke(p(9.8, 17.0), 2.3 * s, stroke);
         }
         Icon::Refresh => {
-            draw_arc(painter, p(12.0, 12.0), 7.8 * s, -1.1, 4.4, 24, stroke);
-            line(&[(20.0, 4.2), (20.0, 10.4), (13.8, 10.4)]);
+            draw_arc(painter, p(12.0, 12.0), 8.0 * s, 0.18, 5.50, 30, stroke);
+            line(&[(17.65, 6.35), (20.5, 9.2)]);
+            line(&[(20.5, 3.2), (20.5, 9.2), (14.5, 9.2)]);
         }
         Icon::Rotate => {
             draw_arc(painter, p(12.0, 12.0), 7.8 * s, 1.4, 6.4, 24, stroke);

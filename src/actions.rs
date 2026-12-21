@@ -8,6 +8,10 @@ use std::time::Duration;
 type CGEventSourceRef = *mut c_void;
 type CGEventRef = *mut c_void;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CGPoint { x: f64, y: f64 }
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
@@ -16,6 +20,10 @@ extern "C" {
         virtual_key: u16,
         key_down: bool,
     ) -> CGEventRef;
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventCreateMouseEvent(source: CGEventSourceRef, mouse_type: u32, point: CGPoint, button: u32) -> CGEventRef;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventCreateScrollWheelEvent(
         source: CGEventSourceRef,
         units: u32,
@@ -31,11 +39,22 @@ const FLAG_SHIFT: u64 = 1 << 17;
 const FLAG_CTRL: u64 = 1 << 18;
 const FLAG_ALT: u64 = 1 << 19;
 const FLAG_META: u64 = 1 << 20;
+const FLAG_NUMERIC_PAD: u64 = 1 << 21;
+const FLAG_SECONDARY_FN: u64 = 1 << 23;
 
 const KEY_CMD: u16 = 0x37;
 const KEY_SHIFT: u16 = 0x38;
 const KEY_ALT: u16 = 0x3a;
 const KEY_CTRL: u16 = 0x3b;
+const LEFT_MOUSE_DOWN: u32 = 1;
+const LEFT_MOUSE_UP: u32 = 2;
+const LEFT_BUTTON: u32 = 0;
+const MOUSE_EVENT_CLICK_STATE: u32 = 1; // kCGMouseEventClickState
+
+/// Lines scrolled per press when a regular button is mapped to horizontal scroll.
+/// Positive = content moves left (scroll left), negative = scroll right, matching
+/// `CGEventCreateScrollWheelEvent`'s horizontal wheel convention.
+const SCROLL_BUTTON_STEP: i32 = 6;
 
 pub fn validate_action(mut action: Action) -> Result<Action, String> {
     match &mut action {
@@ -89,6 +108,10 @@ pub fn validate_action(mut action: Action) -> Result<Action, String> {
             *target = t.to_string();
         }
         Action::ToggleSmartShift => {}
+        Action::DoubleClick => {}
+        Action::ScrollHorizontal { direction, label } => {
+            *label = direction.label().to_string();
+        }
         Action::None => {}
     }
     Ok(action)
@@ -123,65 +146,145 @@ pub fn execute_action(action: &Action) -> Result<String, String> {
         Action::ToggleSmartShift => {
             Err("“切换滚轮阻尼”需要通过已连接鼠标的 Logi Mouse 引擎执行".to_string())
         }
+        Action::DoubleClick => {
+            post_double_click()?;
+            Ok("已双击当前指针位置".to_string())
+        }
+        Action::ScrollHorizontal { direction, .. } => {
+            let lines = match direction {
+                crate::model::ScrollDirection::Left => SCROLL_BUTTON_STEP,
+                crate::model::ScrollDirection::Right => -SCROLL_BUTTON_STEP,
+            };
+            post_horizontal_scroll(lines)?;
+            Ok(format!("已{}", direction.label()))
+        }
         Action::None => Ok("已拦截此按键（无操作）".to_string()),
     }
 }
 
-fn post_keystroke(code: &str, modifiers: &[String]) -> Result<(), String> {
-    if !permissions::accessibility_granted() {
-        return Err("需要“辅助功能”权限才能发送快捷键。请回到首页开启该权限后重试。".to_string());
+const DOUBLE_CLICK_EVENTS: [(u32, i64); 4] = [
+    (LEFT_MOUSE_DOWN, 1),
+    (LEFT_MOUSE_UP, 1),
+    (LEFT_MOUSE_DOWN, 2),
+    (LEFT_MOUSE_UP, 2),
+];
+
+fn post_double_click() -> Result<(), String> {
+    let access = permissions::snapshot();
+    if !access.accessibility {
+        return Err("需要“辅助功能”权限才能模拟鼠标点击。请回到首页开启该权限后重试。".into());
     }
-    let keycode = keycode_for(code).ok_or_else(|| format!("不支持的按键：{code}"))?;
-    let mut flags = 0u64;
-    let mut mod_keys: Vec<(u16, u64)> = Vec::new();
-    for m in ["meta", "ctrl", "alt", "shift"] {
-        if modifiers.iter().any(|x| x == m) {
-            let (key, flag) = match m {
-                "meta" => (KEY_CMD, FLAG_META),
-                "ctrl" => (KEY_CTRL, FLAG_CTRL),
-                "alt" => (KEY_ALT, FLAG_ALT),
-                "shift" => (KEY_SHIFT, FLAG_SHIFT),
-                _ => unreachable!(),
-            };
-            flags |= flag;
-            mod_keys.push((key, flags));
-        }
+    if !access.post_events {
+        return Err("macOS 尚未允许当前版本发送鼠标事件。请在辅助功能中确认授权后重启 Logi Mouse。".into());
     }
     unsafe {
+        let source = CGEventSourceCreate(1);
+        if source.is_null() { return Err("无法创建鼠标事件源".into()); }
+        let probe = CGEventCreate(source);
+        if probe.is_null() { CFRelease(source); return Err("无法读取当前指针位置".into()); }
+        let point = CGEventGetLocation(probe);
+        CFRelease(probe);
+        let mut events = Vec::with_capacity(DOUBLE_CLICK_EVENTS.len());
+        for (kind, state) in DOUBLE_CLICK_EVENTS {
+            let event = CGEventCreateMouseEvent(source, kind, point, LEFT_BUTTON);
+            if event.is_null() { break; }
+            CGEventSetIntegerValueField(event, MOUSE_EVENT_CLICK_STATE, state);
+            events.push(event);
+        }
+        let complete = events.len() == DOUBLE_CLICK_EVENTS.len();
+        if complete {
+            for (i, event) in events.iter().enumerate() {
+                CGEventPost(0, *event);
+                if i + 1 < events.len() { thread::sleep(Duration::from_millis(20)); }
+            }
+        }
+        for event in events { CFRelease(event); }
+        CFRelease(source);
+        if !complete { return Err("无法创建完整的双击事件，未发送点击".into()); }
+    }
+    Ok(())
+}
+
+fn post_keystroke(code: &str, modifiers: &[String]) -> Result<(), String> {
+    let access = permissions::snapshot();
+    if !access.accessibility {
+        return Err("需要“辅助功能”权限才能发送快捷键。请回到首页开启该权限后重试。".to_string());
+    }
+    if !access.post_events {
+        return Err("macOS 尚未允许当前版本发送按键。请在辅助功能中确认授权后重启 Logi Mouse。".into());
+    }
+    let keycode = keycode_for(code).ok_or_else(|| format!("不支持的按键：{code}"))?;
+    let sequence = keystroke_sequence(keycode, modifiers);
+    unsafe {
         let source = CGEventSourceCreate(1); // kCGEventSourceStateHIDSystemState
-        // Press modifiers first so apps that inspect physical modifier state see them.
-        for (key, f) in &mod_keys {
-            post_key(source, *key, true, *f);
-            thread::sleep(Duration::from_millis(9));
+        if source.is_null() {
+            return Err("无法创建键盘事件源".into());
         }
-        post_key(source, keycode, true, flags);
-        thread::sleep(Duration::from_millis(14));
-        post_key(source, keycode, false, flags);
-        thread::sleep(Duration::from_millis(9));
-        for (key, f) in mod_keys.iter().rev() {
-            post_key(source, *key, false, *f);
-            thread::sleep(Duration::from_millis(7));
+        // Allocate every key-up before posting anything to avoid a partial chord.
+        let mut events = Vec::with_capacity(sequence.len());
+        for &(key, down, flags) in &sequence {
+            let event = CGEventCreateKeyboardEvent(source, key, down);
+            if event.is_null() {
+                break;
+            }
+            CGEventSetFlags(event, flags);
+            events.push(event);
         }
-        if !source.is_null() {
-            CFRelease(source as *const c_void);
+        let complete = events.len() == sequence.len();
+        for (event, (key, down, _)) in events.into_iter().zip(sequence) {
+            if complete {
+                CGEventPost(0, event); // kCGHIDEventTap
+                let delay = match (key == keycode, down) {
+                    (true, true) => 14,
+                    (false, false) => 7,
+                    _ => 9,
+                };
+                thread::sleep(Duration::from_millis(delay));
+            }
+            CFRelease(event);
+        }
+        CFRelease(source);
+        if !complete {
+            return Err("无法创建完整的快捷键事件，未发送按键".into());
         }
     }
     Ok(())
 }
 
-unsafe fn post_key(source: CGEventSourceRef, keycode: u16, down: bool, flags: u64) {
-    let event = CGEventCreateKeyboardEvent(source, keycode, down);
-    if event.is_null() {
-        return;
+// Each event carries the modifier state *after* that key transition.
+fn keystroke_sequence(keycode: u16, modifiers: &[String]) -> Vec<(u16, bool, u64)> {
+    let keys = [
+        ("meta", KEY_CMD, FLAG_META),
+        ("ctrl", KEY_CTRL, FLAG_CTRL),
+        ("alt", KEY_ALT, FLAG_ALT),
+        ("shift", KEY_SHIFT, FLAG_SHIFT),
+    ];
+    let mut flags = 0;
+    let mut events = Vec::with_capacity(2 + 2 * keys.len());
+    for (name, key, mask) in keys {
+        if modifiers.iter().any(|m| m == name) {
+            flags |= mask;
+            events.push((key, true, flags));
+        }
     }
-    CGEventSetFlags(event, flags);
-    CGEventPost(0, event); // kCGHIDEventTap
-    CFRelease(event as *const c_void);
+    // Spaces expects both physical arrow-key flags on the arrow, not Control.
+    let key_flags = match keycode {
+        123..=126 => flags | FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN,
+        _ => flags,
+    };
+    events.push((keycode, true, key_flags));
+    events.push((keycode, false, key_flags));
+    for (_, key, mask) in keys.into_iter().rev() {
+        if flags & mask != 0 {
+            flags &= !mask;
+            events.push((key, false, flags));
+        }
+    }
+    events
 }
 
-/// Post a horizontal line-scroll event. Used only for the direction of the
-/// thumb wheel that the user has NOT remapped while the other direction is
-/// diverted to a custom action, so the default sideways scrolling still works.
+/// Post a horizontal line-scroll event. Positive `lines` scrolls left
+/// (content moves right), negative scrolls right.
 pub fn post_horizontal_scroll(lines: i32) -> Result<(), String> {
     if lines == 0 {
         return Ok(());
@@ -441,6 +544,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn double_click_uses_two_down_up_pairs_and_click_states() {
+        assert_eq!(DOUBLE_CLICK_EVENTS, [(1, 1), (2, 1), (1, 2), (2, 2)]);
+    }
+
+    #[test]
+    fn desktop_shortcuts_match_macos_arrow_events() {
+        for (code, key) in [("ArrowLeft", 123), ("ArrowRight", 124)] {
+            assert_eq!(
+                keystroke_sequence(keycode_for(code).unwrap(), &["ctrl".into()]),
+                [
+                    (59, true, 0x040000),
+                    (key, true, 0xa40000),
+                    (key, false, 0xa40000),
+                    (59, false, 0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn regular_shortcuts_release_modifiers_in_reverse_order() {
+        assert_eq!(
+            keystroke_sequence(21, &["shift".into(), "meta".into()]),
+            [
+                (KEY_CMD, true, FLAG_META),
+                (KEY_SHIFT, true, FLAG_META | FLAG_SHIFT),
+                (21, true, FLAG_META | FLAG_SHIFT),
+                (21, false, FLAG_META | FLAG_SHIFT),
+                (KEY_SHIFT, false, FLAG_META),
+                (KEY_CMD, false, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn keycodes_match_macos_ansi_layout() {
         assert_eq!(keycode_for("KeyC"), Some(8));
         assert_eq!(keycode_for("KeyV"), Some(9));
@@ -483,5 +621,27 @@ mod tests {
             label: String::new(),
         })
         .is_err());
+    }
+
+    #[test]
+    fn horizontal_scroll_action_gets_direction_label_and_roundtrips_json() {
+        let left = validate_action(Action::ScrollHorizontal {
+            direction: crate::model::ScrollDirection::Left,
+            label: String::new(),
+        })
+        .unwrap();
+        assert_eq!(left.label(), "向左滚动");
+        let json = serde_json::to_string(&left).unwrap();
+        assert!(json.contains("\"type\":\"scrollHorizontal\""), "{json}");
+        assert!(json.contains("\"direction\":\"left\""), "{json}");
+        let back: Action = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, left);
+
+        let right = validate_action(Action::ScrollHorizontal {
+            direction: crate::model::ScrollDirection::Right,
+            label: String::new(),
+        })
+        .unwrap();
+        assert_eq!(right.label(), "向右滚动");
     }
 }

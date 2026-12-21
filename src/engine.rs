@@ -23,6 +23,7 @@ pub const CID_SMART_SHIFT: u16 = 0x00c4;
 /// the side thumb wheel (a HIRES/THUMB_WHEEL axis, not a HID++ button CID).
 pub const CID_THUMB_UP: u16 = 0xff01;
 pub const CID_THUMB_DOWN: u16 = 0xff02;
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(300);
 
 pub fn is_thumb_cid(cid: u16) -> bool {
     cid == CID_THUMB_UP || cid == CID_THUMB_DOWN
@@ -144,6 +145,14 @@ enum WorkerReport {
     Disconnected { reason: String },
 }
 
+#[derive(PartialEq)]
+struct ButtonActions {
+    single: Option<Action>,
+    double: Option<Action>,
+}
+
+type SharedActions = Arc<RwLock<BTreeMap<u16, Arc<ButtonActions>>>>;
+
 pub struct Engine {
     transport: Option<Arc<Hidpp>>,
     session: Option<DeviceSession>,
@@ -156,7 +165,7 @@ pub struct Engine {
     tw_diverted: bool,
     tw_inverted: bool,
     tw_applied: bool,
-    shared_actions: Arc<RwLock<BTreeMap<u16, Action>>>,
+    shared_actions: SharedActions,
     runtime: Arc<Mutex<RuntimeView>>,
     report_tx: Sender<WorkerReport>,
     report_rx: Receiver<WorkerReport>,
@@ -184,19 +193,20 @@ impl Engine {
         let mut mappings = BTreeMap::new();
         if let Ok(text) = fs::read_to_string(&config_path) {
             if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&text) {
-                for (k, v) in cfg.mappings {
+                for (k, mut v) in cfg.mappings {
                     if let Ok(cid) = u16::from_str_radix(k.trim_start_matches("0x"), 16) {
+                        if is_thumb_cid(cid) || is_reserved(cid) {
+                            v.double_action = None;
+                        }
+                        if v.double_only && v.double_action.is_none() {
+                            continue;
+                        }
                         mappings.insert(cid, v);
                     }
                 }
             }
         }
-        let shared_actions = Arc::new(RwLock::new(
-            mappings
-                .iter()
-                .map(|(cid, rec)| (*cid, rec.action.clone()))
-                .collect::<BTreeMap<_, _>>(),
-        ));
+        let shared_actions = Arc::new(RwLock::new(BTreeMap::new()));
         let (report_tx, report_rx) = mpsc::channel();
         let mut engine = Engine {
             transport: None,
@@ -311,6 +321,8 @@ impl Engine {
                     role,
                     slot,
                     action: rec.action.clone(),
+                    double_action: rec.double_action.clone(),
+                    single_configured: !rec.double_only,
                     active,
                     error,
                 }
@@ -339,16 +351,20 @@ impl Engine {
         }
     }
 
-    /// Called by the frontend every couple of seconds.
-    pub fn periodic_refresh(&mut self) {
+    /// Manual refresh bypasses the connection and battery polling intervals.
+    pub fn refresh(&mut self, force: bool) {
         self.drain_reports();
         let perms = permissions::snapshot();
         let now = now_ms();
-        if self.transport.is_none() && perms.listen_granted && now.saturating_sub(self.last_connect_attempt_ms) > 1800 {
+        if self.transport.is_none() && perms.listen_granted
+            && (force || now.saturating_sub(self.last_connect_attempt_ms) > 1800)
+        {
             self.connect();
             return;
         }
-        if self.transport.is_some() && now.saturating_sub(self.last_battery_refresh_ms) > 20_000 {
+        if self.transport.is_some()
+            && (force || now.saturating_sub(self.last_battery_refresh_ms) > 20_000)
+        {
             self.last_battery_refresh_ms = now;
             if let (Some(t), Some(s)) = (&self.transport, &self.session) {
                 let meta = s.read_meta(t);
@@ -613,7 +629,10 @@ impl Engine {
         }
     }
 
-    pub fn set_mapping(&mut self, cid: u16, action: Action) -> Result<(), String> {
+    pub fn set_mapping(&mut self, cid: u16, action: Action, double: bool) -> Result<(), String> {
+        if double && (is_thumb_cid(cid) || is_reserved(cid)) {
+            return Err("这个控制不支持双击映射".to_string());
+        }
         let action = validate_action(action)?;
         if self.transport.is_none() {
             return Err("鼠标未连接，无法应用按键映射".to_string());
@@ -639,6 +658,8 @@ impl Engine {
                 cid,
                 MappingRecord {
                     action: action.clone(),
+                    double_action: None,
+                    double_only: false,
                     original_mapping_flags: None,
                     original_mapped_to: None,
                 },
@@ -665,13 +686,6 @@ impl Engine {
         if is_reserved(cid) {
             return Err("左键和右键保留给系统点击与上下文菜单，不能重新映射".to_string());
         }
-        let (orig_flags, orig_mapped) = match self.mappings.get(&cid) {
-            Some(rec) => (
-                rec.original_mapping_flags.unwrap_or(raw.mapping_flags),
-                rec.original_mapped_to.unwrap_or(raw.mapped_to),
-            ),
-            None => (raw.mapping_flags & !0x0001, raw.mapped_to),
-        };
         {
             let s = self.session.as_ref().unwrap();
             let t = self.transport.as_ref().unwrap();
@@ -699,14 +713,21 @@ impl Engine {
         if !confirmed {
             return Err("设备没有确认拦截状态，映射未保存".to_string());
         }
-        self.mappings.insert(
-            cid,
-            MappingRecord {
-                action: action.clone(),
-                original_mapping_flags: Some(orig_flags),
-                original_mapped_to: Some(orig_mapped),
-            },
-        );
+        let rec = self.mappings.entry(cid).or_insert(MappingRecord {
+            action: Action::None,
+            double_action: None,
+            double_only: true,
+            original_mapping_flags: Some(raw.mapping_flags & !0x0001),
+            original_mapped_to: Some(raw.mapped_to),
+        });
+        rec.original_mapping_flags.get_or_insert(raw.mapping_flags & !0x0001);
+        rec.original_mapped_to.get_or_insert(raw.mapped_to);
+        if double {
+            rec.double_action = Some(action.clone());
+        } else {
+            rec.action = action.clone();
+            rec.double_only = false;
+        }
         self.applied.insert(cid);
         self.sync_shared_actions();
         if let Err(e) = self.persist() {
@@ -714,8 +735,9 @@ impl Engine {
             return Err(e);
         }
         let name = control_meta(cid).0;
-        self.notice = Some(format!("{name} → {}", action.label()));
-        self.log("success", format!("已将{name}映射为：{}", action.label()));
+        let gesture = if double { "双击" } else { "单击" };
+        self.notice = Some(format!("{name} · {gesture} → {}", action.label()));
+        self.log("success", format!("已将{name}的{gesture}映射为：{}", action.label()));
         Ok(())
     }
 
@@ -749,8 +771,11 @@ impl Engine {
         Ok(())
     }
 
-    pub fn clear_mapping(&mut self, cid: u16) -> Result<(), String> {
+    pub fn clear_mapping(&mut self, cid: u16, double: bool) -> Result<(), String> {
         if is_thumb_cid(cid) {
+            if double {
+                return Err("拇指滚轮不支持双击映射".to_string());
+            }
             let other = if cid == CID_THUMB_UP { CID_THUMB_DOWN } else { CID_THUMB_UP };
             let still_used = self.mappings.contains_key(&other);
             if !still_used && self.tw_applied && self.transport.is_some() {
@@ -774,22 +799,56 @@ impl Engine {
             }
             return Ok(());
         }
-        if self.transport.is_some() && self.raw_controls.iter().any(|c| c.cid == cid) {
-            self.restore_control(cid)?;
+        let Some(rec) = self.mappings.get_mut(&cid) else {
+            return Ok(());
+        };
+        let (configured, keep_other_action) = if double {
+            (rec.double_action.is_some(), !rec.double_only)
+        } else {
+            (!rec.double_only, rec.double_action.is_some())
+        };
+        if !configured {
+            return Ok(());
         }
-        let removed = self.mappings.remove(&cid).is_some();
+        let name = control_meta(cid).0;
+        if keep_other_action {
+            let gesture = if double {
+                rec.double_action = None;
+                "双击"
+            } else {
+                rec.action = Action::None;
+                rec.double_only = true;
+                "单击"
+            };
+            self.sync_shared_actions();
+            self.persist()?;
+            let message = format!("已清除{name}的{gesture}动作");
+            self.notice = Some(message.clone());
+            self.log("info", message);
+            return Ok(());
+        }
+        if let Ok(mut shared) = self.shared_actions.write() {
+            shared.remove(&cid);
+        }
+        if self.transport.is_some() && self.raw_controls.iter().any(|c| c.cid == cid) {
+            if let Err(e) = self.restore_control(cid) {
+                self.sync_shared_actions();
+                return Err(e);
+            }
+        }
+        self.mappings.remove(&cid);
         self.applied.remove(&cid);
         self.sync_shared_actions();
         self.persist()?;
-        if removed {
-            let name = control_meta(cid).0;
-            self.notice = Some(format!("{name} 已恢复默认功能"));
-            self.log("info", format!("已恢复{name}的默认功能"));
-        }
+        self.notice = Some(format!("{name} 已恢复默认功能"));
+        self.log("info", format!("已恢复{name}的默认功能"));
         Ok(())
     }
 
     pub fn restore_defaults(&mut self) -> Result<(), String> {
+        if let Ok(mut shared) = self.shared_actions.write() {
+            shared.retain(|cid, _| is_thumb_cid(*cid));
+        }
         let cids: Vec<u16> = self.mappings.keys().copied().collect();
         let mut errors = Vec::new();
         let mut restored = 0usize;
@@ -856,9 +915,26 @@ impl Engine {
 
     fn sync_shared_actions(&self) {
         if let Ok(mut shared) = self.shared_actions.write() {
-            shared.clear();
+            shared.retain(|cid, _| self.mappings.contains_key(cid));
             for (cid, rec) in &self.mappings {
-                shared.insert(*cid, rec.action.clone());
+                let active = if is_thumb_cid(*cid) {
+                    self.tw_applied && self.tw_diverted
+                } else {
+                    self.applied.contains(cid)
+                };
+                if !active {
+                    shared.remove(cid);
+                    continue;
+                }
+                let actions = ButtonActions {
+                    single: (!rec.double_only).then(|| rec.action.clone()),
+                    double: rec.double_action.clone(),
+                };
+                // In-flight clicks keep their original binding, so a changed
+                // or removed binding cannot trigger an action from an earlier press.
+                if shared.get(cid).is_none_or(|current| **current != actions) {
+                    shared.insert(*cid, Arc::new(actions));
+                }
             }
         }
     }
@@ -905,7 +981,7 @@ impl Engine {
             let exe = std::env::current_exe().map_err(|e| format!("无法确定应用路径：{e}"))?;
             let exe_str = xml_escape(&exe.to_string_lossy());
             let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.litao.logimouse</string>\n  <key>ProgramArguments</key><array><string>{exe_str}</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>LimitLoadToSessionType</key><string>Aqua</string>\n  <key>ProcessType</key><string>Interactive</string>\n</dict>\n</plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.litao.logimouse</string>\n  <key>ProgramArguments</key><array><string>{exe_str}</string><string>--background</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>LimitLoadToSessionType</key><string>Aqua</string>\n  <key>ProcessType</key><string>Interactive</string>\n</dict>\n</plist>\n"
             );
             if let Some(dir) = self.launch_agent_path.parent() {
                 fs::create_dir_all(dir).map_err(|e| format!("无法创建启动项目录：{e}"))?;
@@ -927,6 +1003,9 @@ impl Engine {
     /// Called on app exit: give the mouse's buttons back to firmware defaults while
     /// preserving the saved configuration for the next launch.
     pub fn release_device(&mut self) {
+        if let Ok(mut shared) = self.shared_actions.write() {
+            shared.clear();
+        }
         if self.transport.is_some() {
             if self.tw_applied {
                 if let (Some(s), Some(t)) = (&self.session, &self.transport) {
@@ -985,23 +1064,144 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+struct PendingClick {
+    deadline: Instant,
+    actions: Arc<ButtonActions>,
+}
+
+struct ButtonClick {
+    cid: u16,
+    double: bool,
+    actions: Arc<ButtonActions>,
+}
+
+impl ButtonClick {
+    fn action(&self) -> Option<&Action> {
+        if self.double {
+            self.actions.double.as_ref()
+        } else {
+            self.actions.single.as_ref()
+        }
+    }
+}
+
+#[derive(Default)]
+struct ButtonClicks {
+    pressed: HashSet<u16>,
+    pending: BTreeMap<u16, PendingClick>,
+}
+
+impl ButtonClicks {
+    fn receive_timeout(&self, now: Instant) -> Duration {
+        self.pending
+            .values()
+            .map(|click| click.deadline.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_millis(500))
+    }
+
+    fn expire(&mut self, now: Instant) -> Vec<ButtonClick> {
+        let mut ready = Vec::new();
+        self.pending.retain(|&cid, pending| {
+            if pending.deadline > now {
+                return true;
+            }
+            ready.push(ButtonClick {
+                cid,
+                double: false,
+                actions: pending.actions.clone(),
+            });
+            false
+        });
+        ready
+    }
+
+    fn update_pressed(
+        &mut self,
+        cids: Vec<u16>,
+        now: Instant,
+        actions: &BTreeMap<u16, Arc<ButtonActions>>,
+    ) -> Vec<ButtonClick> {
+        let current: HashSet<u16> = cids.into_iter().collect();
+        let mut ready = Vec::new();
+        for &cid in current.difference(&self.pressed) {
+            let Some(actions) = actions.get(&cid) else {
+                continue;
+            };
+            let pending = self.pending.remove(&cid);
+            if actions.double.is_none() {
+                ready.push(ButtonClick {
+                    cid,
+                    double: false,
+                    actions: actions.clone(),
+                });
+            } else if pending.is_some_and(|p| Arc::ptr_eq(&p.actions, actions)) {
+                ready.push(ButtonClick {
+                    cid,
+                    double: true,
+                    actions: actions.clone(),
+                });
+            } else {
+                self.pending.insert(
+                    cid,
+                    PendingClick {
+                        deadline: now + DOUBLE_CLICK_INTERVAL,
+                        actions: actions.clone(),
+                    },
+                );
+            }
+        }
+        self.pressed = current;
+        ready
+    }
+}
+
 fn action_worker(
     event_rx: Receiver<HidEvent>,
     reprog_idx: u8,
     thumb_idx: Option<u8>,
     smartshift_idx: Option<u8>,
     transport: Arc<Hidpp>,
-    shared: Arc<RwLock<BTreeMap<u16, Action>>>,
+    shared: SharedActions,
     runtime: Arc<Mutex<RuntimeView>>,
     report_tx: Sender<WorkerReport>,
     controls: Vec<(u16, String)>,
 ) {
-    let mut pressed: HashSet<u16> = HashSet::new();
+    let mut clicks = ButtonClicks::default();
     let mut thumb_active: Option<i8> = None;
     let mut last_thumb_event: Option<Instant> = None;
+    let dispatch_click = |click: ButtonClick| {
+        let Some(action) = click.action() else {
+            return;
+        };
+        let still_mapped = shared.read().is_ok_and(|m| {
+            m.get(&click.cid).is_some_and(|a| Arc::ptr_eq(a, &click.actions))
+        });
+        if still_mapped {
+            trigger_action(
+                click.cid,
+                action,
+                click.double,
+                &transport,
+                smartshift_idx,
+                &runtime,
+                &report_tx,
+                &controls,
+            );
+        }
+    };
     loop {
-        match event_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(HidEvent::Notification { frame }) => {
+        match event_rx.recv_timeout(clicks.receive_timeout(Instant::now())) {
+            Ok(HidEvent::Notification { frame, received_at: now }) => {
+                // Classify queued input by arrival time, even when executing a
+                // previous action held the worker past this click's deadline.
+                let mut ready = clicks.expire(now);
+                if let Some(cids) = parse_pressed_cids(&frame, reprog_idx) {
+                    if let Ok(actions) = shared.read() {
+                        ready.extend(clicks.update_pressed(cids, now, &actions));
+                    }
+                }
+                ready.into_iter().for_each(&dispatch_click);
                 if let Some(tw_idx) = thumb_idx {
                     if let Some(delta) = parse_thumbwheel_delta(&frame, tw_idx) {
                         if delta == 0 {
@@ -1017,19 +1217,49 @@ fn action_worker(
                         // notifications. Trigger a mapped action once when a
                         // gesture starts (after a pause) or the direction flips;
                         // ignore the rest of the same burst.
-                        let now = Instant::now();
                         let paused = last_thumb_event
                             .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(220));
                         let direction_changed = thumb_active != Some(sign);
                         last_thumb_event = Some(now);
                         thumb_active = Some(sign);
-                        let action = shared.read().ok().and_then(|m| m.get(&cid).cloned());
+                        let action = shared
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(&cid).and_then(|a| a.single.clone()));
                         match action {
+                            Some(Action::ScrollHorizontal { direction, .. }) => {
+                                // A scroll action on a thumb-wheel direction behaves
+                                // like a native axis: every HID++ delta becomes a
+                                // horizontal scroll in the chosen direction, so the
+                                // speed of the wheel controls the scroll distance.
+                                let magnitude = (delta as i32).abs().max(1);
+                                let lines = match direction {
+                                    ScrollDirection::Left => magnitude,
+                                    ScrollDirection::Right => -magnitude,
+                                };
+                                let _ = post_horizontal_scroll(lines);
+                                if paused || direction_changed {
+                                    let _ = report_tx.send(WorkerReport::Log {
+                                        level: "event",
+                                        message: format!("拇指滚轮 → {}", direction.label()),
+                                    });
+                                    if let Ok(mut rt) = runtime.lock() {
+                                        rt.last_event = Some(format!(
+                                            "拇指滚轮 → {}",
+                                            direction.label()
+                                        ));
+                                        rt.last_event_ms = now_ms();
+                                        rt.last_action = Some(format!("已{}", direction.label()));
+                                        rt.last_error = None;
+                                    }
+                                }
+                            }
                             Some(action) => {
                                 if paused || direction_changed {
                                     trigger_action(
                                         cid,
                                         &action,
+                                        false,
                                         &transport,
                                         smartshift_idx,
                                         &runtime,
@@ -1044,36 +1274,16 @@ fn action_worker(
                                 let _ = post_horizontal_scroll(-(delta as i32));
                             }
                         }
-                        continue;
                     }
-                }
-                let Some(cids) = parse_pressed_cids(&frame, reprog_idx) else {
-                    continue;
-                };
-                let current: HashSet<u16> = cids.into_iter().collect();
-                let newly_pressed: Vec<u16> = current.difference(&pressed).copied().collect();
-                pressed = current;
-                for cid in newly_pressed {
-                    let action = shared.read().ok().and_then(|m| m.get(&cid).cloned());
-                    let Some(action) = action else {
-                        continue;
-                    };
-                    trigger_action(
-                        cid,
-                        &action,
-                        &transport,
-                        smartshift_idx,
-                        &runtime,
-                        &report_tx,
-                        &controls,
-                    );
                 }
             }
             Ok(HidEvent::Disconnected { reason }) => {
                 let _ = report_tx.send(WorkerReport::Disconnected { reason });
                 return;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                clicks.expire(Instant::now()).into_iter().for_each(&dispatch_click);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -1083,6 +1293,7 @@ fn action_worker(
 fn trigger_action(
     cid: u16,
     action: &Action,
+    double: bool,
     transport: &Hidpp,
     smartshift_idx: Option<u8>,
     runtime: &Arc<Mutex<RuntimeView>>,
@@ -1094,7 +1305,8 @@ fn trigger_action(
         .find(|(c, _)| *c == cid)
         .map(|(_, n)| n.clone())
         .unwrap_or_else(|| control_meta(cid).0);
-    let event_desc = format!("{name} → {}", action.label());
+    let gesture = if double { " · 双击" } else { "" };
+    let event_desc = format!("{name}{gesture} → {}", action.label());
     if let Ok(mut rt) = runtime.lock() {
         rt.last_event = Some(event_desc.clone());
         rt.last_event_ms = now_ms();
@@ -1174,6 +1386,126 @@ fn parse_pressed_cids(frame: &[u8], reprog_idx: u8) -> Option<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_requires_release_and_consumes_the_pending_single_click() {
+        let mut clicks = ButtonClicks::default();
+        let actions = BTreeMap::from([(
+            CID_BACK,
+            Arc::new(ButtonActions {
+                single: Some(Action::None),
+                double: Some(Action::DoubleClick),
+            }),
+        )]);
+        let first = Instant::now();
+        let before_deadline = first + DOUBLE_CLICK_INTERVAL / 2;
+
+        assert!(clicks.update_pressed(vec![CID_BACK], first, &actions).is_empty());
+        assert!(clicks.update_pressed(vec![CID_BACK], before_deadline, &actions).is_empty());
+        assert!(clicks.update_pressed(vec![], before_deadline, &actions).is_empty());
+
+        let ready = clicks.update_pressed(vec![CID_BACK], before_deadline, &actions);
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].double);
+        assert_eq!(ready[0].action(), Some(&Action::DoubleClick));
+        assert!(clicks.expire(first + DOUBLE_CLICK_INTERVAL).is_empty());
+    }
+
+    #[test]
+    fn each_button_has_its_own_deadline_and_single_only_actions_are_immediate() {
+        let mut clicks = ButtonClicks::default();
+        let actions = BTreeMap::from([
+            (CID_BACK, Arc::new(ButtonActions {
+                single: Some(Action::None),
+                double: Some(Action::DoubleClick),
+            })),
+            (CID_FORWARD, Arc::new(ButtonActions {
+                single: None,
+                double: Some(Action::DoubleClick),
+            })),
+            (CID_GESTURE, Arc::new(ButtonActions {
+                single: Some(Action::None),
+                double: None,
+            })),
+        ]);
+        let first = Instant::now();
+        let other = first + DOUBLE_CLICK_INTERVAL / 2;
+        assert!(clicks.update_pressed(vec![CID_BACK], first, &actions).is_empty());
+
+        let ready = clicks.update_pressed(vec![CID_FORWARD, CID_GESTURE], other, &actions);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].cid, CID_GESTURE);
+        assert!(!ready[0].double);
+        assert_eq!(clicks.receive_timeout(other), DOUBLE_CLICK_INTERVAL / 2);
+
+        let ready = clicks.expire(first + DOUBLE_CLICK_INTERVAL);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].cid, CID_BACK);
+        assert_eq!(ready[0].action(), Some(&Action::None));
+        let ready = clicks.expire(other + DOUBLE_CLICK_INTERVAL);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].cid, CID_FORWARD);
+        assert_eq!(ready[0].action(), None);
+    }
+
+    #[test]
+    fn changing_a_binding_breaks_the_click_pair() {
+        let mut clicks = ButtonClicks::default();
+        let binding = || Arc::new(ButtonActions { single: None, double: Some(Action::DoubleClick) });
+        let mut actions = BTreeMap::from([(CID_BACK, binding())]);
+        let first = Instant::now();
+        let second = first + DOUBLE_CLICK_INTERVAL / 2;
+        assert!(clicks.update_pressed(vec![CID_BACK], first, &actions).is_empty());
+        assert!(clicks.update_pressed(vec![], second, &actions).is_empty());
+        actions.insert(CID_BACK, binding());
+        assert!(clicks.update_pressed(vec![CID_BACK], second, &actions).is_empty());
+        assert_eq!(clicks.receive_timeout(second), DOUBLE_CLICK_INTERVAL);
+    }
+
+    #[test]
+    fn queued_second_press_is_classified_by_its_arrival_time() {
+        let mut clicks = ButtonClicks::default();
+        let actions = BTreeMap::from([(
+            CID_BACK,
+            Arc::new(ButtonActions {
+                single: Some(Action::None),
+                double: Some(Action::DoubleClick),
+            }),
+        )]);
+        let first = Instant::now();
+        let second = first + DOUBLE_CLICK_INTERVAL / 2;
+        let worker_resumed = first + DOUBLE_CLICK_INTERVAL * 2;
+        clicks.update_pressed(vec![CID_BACK], first, &actions);
+        clicks.update_pressed(vec![], second, &actions);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(second).unwrap();
+        assert_eq!(clicks.receive_timeout(worker_resumed), Duration::ZERO);
+        let received_at = rx.recv_timeout(clicks.receive_timeout(worker_resumed)).unwrap();
+        assert!(clicks.expire(received_at).is_empty());
+        let ready = clicks.update_pressed(vec![CID_BACK], received_at, &actions);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].action(), Some(&Action::DoubleClick));
+    }
+
+    #[test]
+    fn legacy_mappings_keep_explicit_no_op_and_double_only_mappings_round_trip() {
+        let legacy = r#"{"action":{"type":"none"},"original_mapping_flags":4,"original_mapped_to":82}"#;
+        let mut record: MappingRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(record.action, Action::None);
+        assert!(!record.double_only);
+        assert!(record.double_action.is_none());
+        assert_eq!(record.original_mapping_flags, Some(4));
+        assert_eq!(record.original_mapped_to, Some(82));
+
+        record.double_only = true;
+        record.double_action = Some(Action::DoubleClick);
+        let json = serde_json::to_string(&record).unwrap();
+        let loaded: MappingRecord = serde_json::from_str(&json).unwrap();
+        assert!(loaded.double_only);
+        assert_eq!(loaded.double_action, Some(Action::DoubleClick));
+        assert_eq!(loaded.original_mapped_to, Some(82));
+    }
 
     #[test]
     fn parses_press_and_release_notifications() {

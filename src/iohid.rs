@@ -121,7 +121,7 @@ extern "C" {
 
 #[derive(Debug, Clone)]
 pub enum HidEvent {
-    Notification { frame: Vec<u8> },
+    Notification { frame: Vec<u8>, received_at: Instant },
     Disconnected { reason: String },
 }
 
@@ -174,7 +174,10 @@ impl IoContext {
             }
             return;
         }
-        let _ = self.event_tx.send(HidEvent::Notification { frame });
+        let _ = self.event_tx.send(HidEvent::Notification {
+            frame,
+            received_at: Instant::now(),
+        });
     }
 
     fn fail_pending(&mut self, message: &str) {

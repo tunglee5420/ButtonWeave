@@ -43,10 +43,10 @@ impl LogiApp {
         .galley(pos2(x, rect.top() + 54.0), g, MUTED);
         if let Some((label, action_id)) = action {
             let btn_rect = Rect::from_min_size(
-                pos2(rect.right() - 84.0, rect.top() + 42.0),
+                pos2(rect.right() - 84.0, rect.top() + 19.0),
                 Vec2::new(84.0, 32.0),
             );
-            let btn = ui.put(
+            let btn = ui.place(
                 btn_rect,
                 Button::new(RichText::new(label).font(prop(11.0)).color(TEXT_SOFT))
                     .fill(LINE)
@@ -56,7 +56,6 @@ impl LogiApp {
             if btn.clicked() {
                 match action_id {
                     "refresh" => self.refresh(),
-                    "connect" => self.backend.send(UiCommand::Connect),
                     _ => {}
                 }
             }
@@ -129,7 +128,7 @@ impl LogiApp {
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(hero_w);
-                        self.device_hero_card(ui, state, dev);
+                        self.device_hero_card(ui, dev);
                     },
                 );
                 ui.add_space(14.0);
@@ -143,7 +142,7 @@ impl LogiApp {
                 );
             });
         } else {
-            self.device_hero_card(ui, state, dev);
+            self.device_hero_card(ui, dev);
             ui.add_space(12.0);
             self.battery_card(ui, dev);
         }
@@ -153,12 +152,14 @@ impl LogiApp {
         self.device_controls_card(ui, state);
     }
 
-    fn device_hero_card(&mut self, ui: &mut Ui, state: &AppStateView, dev: &DeviceView) {
+    fn device_hero_card(&mut self, ui: &mut Ui, dev: &DeviceView) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.set_min_height(144.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let (art, _) = ui.allocate_exact_size(Vec2::new(94.0, 104.0), Sense::hover());
+                let (art, _) = ui.allocate_exact_size(Vec2::new(120.0, 110.0), Sense::hover());
                 crate::device_art::thumbnail(ui, art.shrink(3.0));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
@@ -197,7 +198,8 @@ impl LogiApp {
     fn battery_card(&mut self, ui: &mut Ui, dev: &DeviceView) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.set_min_height(144.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
             let w = ui.available_width();
             let p = ui.painter().clone();
             p.text(
@@ -384,7 +386,7 @@ impl LogiApp {
                 .map(|d| d.controls.clone())
                 .unwrap_or_default();
             ordered.sort_by_key(|c| (slot_order(&c.slot), c.cid));
-            let cols = [w * 0.27, w * 0.36, w * 0.62];
+            let cols = [w * 0.26, w * 0.38, w * 0.66];
             let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
             let p = ui.painter().clone();
             for (i, text) in ["控制", "CONTROL ID", "固件能力", "当前状态"]
@@ -467,7 +469,7 @@ impl LogiApp {
                 // current state
                 let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
                 let (text, color) = if let Some(m) = mapping {
-                    (truncate_chars(&action_label(&m.action), 12), SUCCESS)
+                    (truncate_chars(&mapping_label(m), 12), SUCCESS)
                 } else if c.diverted {
                     ("被外部程序接管".to_string(), MUTED)
                 } else if c.manageable {
@@ -511,27 +513,23 @@ impl LogiApp {
             p.text(pos2(top.x + 1.0, top.y + 9.0), Align2::LEFT_CENTER, "macOS 权限", bold(14.5), TEXT);
             p.text(pos2(top.x + 1.0, top.y + 26.0), Align2::LEFT_CENTER, "两项权限都在本机系统设置中管理，可随时撤销", prop(11.0), MUTED);
             ui.add_space(37.0);
-            let items: [(&'static str, Icon, &'static str, &'static str, bool, &'static str, &'static str); 2] = [
+            let items = [
                 (
                     "输入监控",
                     Icon::Keyboard,
                     "用于打开鼠标的 HID++ 接口，读取电量并接管中键、侧键、手势键、横向拇指滚轮与主滚轮阻尼动作。不会记录其他键盘输入。",
-                    "开启权限",
                     state.permissions.listen_granted,
-                    "listen",
                     "listen",
                 ),
                 (
                     "辅助功能",
                     Icon::Command,
-                    "用于把按键映射转换成快捷键，例如 ⌘C、⌘⇧4 或 ⌃↑。不开启仍可打开应用或网址。",
-                    "开启权限",
+                    "用于发送快捷键、模拟左键双击和横向滚动。不开启仍可打开应用或网址。",
                     state.permissions.accessibility,
-                    "accessibility",
                     "accessibility",
                 ),
             ];
-            for (i, (title, ic, desc, grant_label, granted, req_kind, settings_kind)) in items.iter().enumerate() {
+            for (title, ic, desc, granted, kind) in &items {
                 let (row, _) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::hover());
                 let p = ui.painter().clone();
                 p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0, LINE));
@@ -539,7 +537,10 @@ impl LogiApp {
                 p.rect(orb, CornerRadius::same(11), LINE, Stroke::new(1.0, LINE), StrokeKind::Inside);
                 icon(&p, Rect::from_center_size(orb.center(), Vec2::splat(18.0)), *ic, ACCENT, 1.5);
                 let tx = row.left() + 48.0;
-                p.text(pos2(tx, row.top() + 21.0), Align2::LEFT_CENTER, *title, prop(12.3), TEXT);
+                let desc_w = (w - 48.0 - 176.0 - 12.0).max(180.0);
+                let g = p.layout(desc.to_string(), prop(11.0), MUTED, desc_w);
+                let title_y = row.center().y - (g.size().y + 4.0) / 2.0;
+                let title_rect = p.text(pos2(tx, title_y), Align2::LEFT_CENTER, *title, prop(12.3), TEXT);
                 // badge
                 let (badge_text, badge_fill, badge_fg) = if *granted {
                     ("已授权", accent_a(24), SUCCESS)
@@ -548,19 +549,14 @@ impl LogiApp {
                 };
                 let bg = p.layout_no_wrap(badge_text.to_string(), prop(11.0), badge_fg);
                 let bw = bg.size().x + 14.0;
-                let title_galley = p.layout_no_wrap(title.to_string(), prop(12.3), TEXT);
-                let badge_rect = Rect::from_min_size(pos2(tx + title_galley.size().x + 7.0, row.top() + 12.0), Vec2::new(bw, 18.0));
+                let badge_rect = Rect::from_min_size(pos2(title_rect.right() + 7.0, title_y - 9.0), Vec2::new(bw, 18.0));
                 p.rect_filled(badge_rect, CornerRadius::same(9), badge_fill);
                 p.text(badge_rect.center(), Align2::CENTER_CENTER, badge_text, prop(11.0), badge_fg);
-                // description
-                let desc_w = (w - 48.0 - 176.0 - 12.0).max(180.0);
-                let g = p.layout(desc.to_string(), prop(11.0), MUTED, desc_w);
-                p.with_clip_rect(Rect::from_min_max(pos2(tx, row.top() + 31.0), pos2(row.left() + 48.0 + desc_w, row.bottom() - 3.0)))
-                    .galley(pos2(tx, row.top() + 32.0), g, MUTED);
+                p.galley(pos2(tx, title_y + 13.0), g, MUTED);
 
                 // buttons
                 let settings_rect = Rect::from_min_size(pos2(row.right() - 72.0, row.center().y - 15.0), Vec2::new(72.0, 30.0));
-                let settings_btn = ui.put(
+                let settings_btn = ui.place(
                     settings_rect,
                     Button::new(RichText::new("系统设置").font(prop(11.0)).color(TEXT_SOFT))
                         .fill(LINE)
@@ -568,25 +564,20 @@ impl LogiApp {
                         .corner_radius(CornerRadius::same(8)),
                 );
                 if settings_btn.clicked() {
-                    open_perm = Some(settings_kind);
+                    open_perm = Some(*kind);
                 }
-                let grant_rect = Rect::from_min_size(pos2(settings_rect.left() - 6.0 - 82.0, row.center().y - 15.0), Vec2::new(82.0, 30.0));
-                let grant_btn = ui.put(
-                    grant_rect,
-                    Button::new(
-                        RichText::new(if *granted { "已授权" } else { *grant_label })
-                            .font(prop(11.0))
-                            .color(if *granted { SUCCESS } else { SUCCESS }),
-                    )
-                    .fill(if *granted { accent_a(18) } else { accent_a(27) })
-                    .stroke(Stroke::new(1.0, accent_a(if *granted { 26 } else { 46 })))
-                    .corner_radius(CornerRadius::same(8)),
-                );
-                if grant_btn.clicked() && !*granted {
-                    perm_req = Some(req_kind);
-                }
-                if i == 0 {
-                    ui.add_space(2.0);
+                if !*granted {
+                    let grant_rect = settings_rect.translate(Vec2::new(-80.0, 0.0));
+                    let grant_btn = ui.place(
+                        grant_rect,
+                        Button::new(RichText::new("开启权限").font(prop(11.0)).color(ACCENT))
+                            .fill(accent_a(22))
+                            .stroke(Stroke::new(1.0, accent_a(46)))
+                            .corner_radius(8),
+                    );
+                    if grant_btn.clicked() {
+                        perm_req = Some(*kind);
+                    }
                 }
             }
             ui.add_space(4.0);
@@ -655,6 +646,7 @@ impl LogiApp {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+            ui.set_min_height(196.0);
             let w = ui.available_width();
             let p = ui.painter().clone();
             let top = ui.cursor().min;
@@ -690,7 +682,7 @@ impl LogiApp {
             theme::paint_wrapped(
                 &p,
                 pos2(row.left() + 1.0, row.top() + 29.0),
-                "写入当前用户的启动项，下次登录自动启动并重新启用按键映射。",
+                "下次登录时在菜单栏运行，自动恢复按键映射。",
                 prop(11.0),
                 MUTED,
                 w - 62.0,
@@ -737,14 +729,14 @@ impl LogiApp {
             p.text(
                 pos2(row2.left() + 1.0, row2.top() + 17.0),
                 Align2::LEFT_CENTER,
-                "退出时恢复默认",
+                if self.tray.is_some() { "关闭窗口后在后台运行" } else { "菜单栏不可用" },
                 prop(11.8),
                 TEXT,
             );
             theme::paint_wrapped(
                 &p,
                 pos2(row2.left() + 1.0, row2.top() + 28.0),
-                "关闭窗口时把按键交还给鼠标固件，下次启动再自动接管。",
+                if self.tray.is_some() { "从菜单栏重新打开窗口，选择退出可恢复鼠标默认功能。" } else { "关闭窗口将退出应用，请重新启动后再试。" },
                 prop(11.0),
                 MUTED,
                 w - 90.0,
@@ -752,9 +744,9 @@ impl LogiApp {
             p.text(
                 pos2(row2.right() - 1.0, row2.top() + 19.0),
                 Align2::RIGHT_CENTER,
-                "始终开启",
+                if self.tray.is_some() { "始终开启" } else { "不可用" },
                 prop(11.0),
-                SUCCESS,
+                if self.tray.is_some() { SUCCESS } else { WARN },
             );
 
             ui.add_space(4.0);
@@ -795,19 +787,20 @@ impl LogiApp {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+            ui.set_min_height(196.0);
             let w = ui.available_width();
             let p = ui.painter().clone();
             let top = ui.cursor().min;
             p.text(pos2(top.x + 1.0, top.y + 9.0), Align2::LEFT_CENTER, "恢复默认", bold(14.5), TEXT);
             p.text(pos2(top.x + 1.0, top.y + 26.0), Align2::LEFT_CENTER, "清除所有自定义映射", prop(11.0), MUTED);
             ui.add_space(36.0);
-            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 108.0), Sense::hover());
+            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 158.0), Sense::hover());
             let p = ui.painter().clone();
             p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0, LINE));
             p.text(pos2(row.left() + 1.0, row.top() + 19.0), Align2::LEFT_CENTER, "所有按键恢复鼠标默认功能", prop(11.8), TEXT);
             theme::paint_wrapped(&p, pos2(row.left() + 1.0, row.top() + 31.0), "中键、侧键、手势键、主滚轮阻尼动作与横向拇指滚轮都会恢复默认；已保存的映射会被清除，原生横向滚动会重新启用。", prop(11.0), MUTED, w - 8.0);
-            let btn_rect = Rect::from_min_size(pos2(row.left() + 1.0, row.top() + 70.0), Vec2::new(124.0, 31.0));
-            let btn = ui.put(
+            let btn_rect = Rect::from_min_size(pos2(row.left() + 1.0, row.bottom() - 32.0), Vec2::new(124.0, 32.0));
+            let btn = ui.place(
                 btn_rect,
                 Button::new(RichText::new("全部恢复默认").font(prop(11.0)).color(DANGER))
                     .fill(Color32::from_rgba_unmultiplied(255, 117, 107, 18))
@@ -847,7 +840,7 @@ impl LogiApp {
                 pos2(head.right() - 72.0, head.top() + 4.0),
                 Vec2::new(72.0, 27.0),
             );
-            let copy_resp = ui.put(
+            let copy_resp = ui.place(
                 copy_rect,
                 Button::new(RichText::new("复制日志").font(prop(11.0)).color(TEXT_SOFT))
                     .fill(LINE)
@@ -978,7 +971,6 @@ impl LogiApp {
         let mut perm_req: Option<&'static str> = None;
         let mut open_perm: Option<&'static str> = None;
         let mut refresh = false;
-        let mut connect = false;
         let mut dismiss = false;
 
         egui::Modal::new(Id::new("onboarding_modal"))
@@ -1076,14 +1068,11 @@ impl LogiApp {
                                                 }
                                             }
                                             1 => {
-                                                if primary_button(ui, "重新检测", 92.0, true).clicked() {
-                                                    connect = true;
+                                                if primary_button(ui, "重新检测", 92.0, !self.refreshing).clicked() {
+                                                    refresh = true;
                                                 }
                                                 if ghost_button(ui, "打开蓝牙设置", 104.0, true).clicked() {
                                                     open_perm = Some("bluetooth");
-                                                }
-                                                if ghost_button(ui, "刷新权限", 78.0, true).clicked() {
-                                                    refresh = true;
                                                 }
                                             }
                                             _ => {
@@ -1094,6 +1083,9 @@ impl LogiApp {
                                                     open_perm = Some("accessibility");
                                                 }
                                             }
+                                        }
+                                        if step != 1 && ghost_button(ui, "重新检测", 80.0, !self.refreshing).clicked() {
+                                            refresh = true;
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let skip = ui.add(
@@ -1108,7 +1100,7 @@ impl LogiApp {
                                     });
                                     ui.add_space(2.0);
                                     let tip = match step {
-                                        0 => "点击后按 macOS 提示前往“隐私与安全性 → 输入监控”，打开 Logi Mouse 的开关。",
+                                        0 => "列表中没有 Logi Mouse 时，点「＋」从“应用程序”添加。授权后请重新检测。",
                                         1 => "如果系统还没有列出鼠标，请先点一下鼠标按键，或重新开关它的蓝牙连接。",
                                         _ => "点击后按 macOS 提示前往“隐私与安全性 → 辅助功能”，打开 Logi Mouse 的开关。",
                                     };
@@ -1128,15 +1120,12 @@ impl LogiApp {
         if refresh {
             self.refresh();
         }
-        if connect {
-            self.backend.send(UiCommand::Connect);
-        }
         if dismiss {
             self.onboarding_dismissed = true;
             self.show_onboarding = false;
             self.set_toast(
                 "info",
-                "可以随时点击侧边栏权限入口或离线提示中的“设置向导”重新打开。",
+                "可在顶部“设置与权限”中继续授权。",
             );
         }
     }
@@ -1261,14 +1250,14 @@ fn draw_onboarding_visual(ui: &mut Ui, rect: Rect, step: usize) {
         CornerRadius {
             nw: 22,
             ne: 0,
-            sw: 0,
-            se: 22,
+            sw: 22,
+            se: 0,
         },
         Color32::from_rgb(241, 243, 249),
     );
     let art = Rect::from_center_size(
         pos2(rect.center().x, rect.center().y - 8.0),
-        Vec2::new(130.0, 190.0),
+        Vec2::new(190.0, 190.0),
     );
     crate::device_art::thumbnail(ui, art);
     let caption = match step {
