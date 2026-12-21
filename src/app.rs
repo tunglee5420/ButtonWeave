@@ -1,0 +1,650 @@
+mod inspector;
+mod layout;
+mod secondary;
+
+use crate::actions;
+use crate::backend::{Backend, UiCommand, UiMessage};
+use crate::engine;
+use crate::model::*;
+use crate::permissions;
+use crate::theme::{self, *};
+use eframe::egui::{
+    self, pos2, Align, Align2, Button, Color32, Context, CornerRadius, CursorIcon, FontId, Frame,
+    Id, Key, Label, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
+    StrokeKind, TextEdit, TextStyle, Ui, Vec2,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Buttons,
+    Device,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftKind {
+    Keystroke,
+    OpenApp,
+    OpenUrl,
+    SmartShift,
+    None,
+}
+
+#[derive(Clone)]
+struct Draft {
+    kind: DraftKind,
+    code: Option<String>,
+    modifiers: Vec<String>,
+    target: String,
+}
+
+impl Draft {
+    fn from_mapping(mapping: Option<&MappingView>) -> Self {
+        let mut d = Draft {
+            kind: DraftKind::Keystroke,
+            code: None,
+            modifiers: Vec::new(),
+            target: String::new(),
+        };
+        if let Some(m) = mapping {
+            match &m.action {
+                Action::Keystroke {
+                    code, modifiers, ..
+                } => {
+                    d.kind = DraftKind::Keystroke;
+                    d.code = Some(code.clone());
+                    d.modifiers = modifiers.clone();
+                }
+                Action::OpenApp { target, .. } => {
+                    d.kind = DraftKind::OpenApp;
+                    d.target = target.clone();
+                }
+                Action::OpenUrl { target, .. } => {
+                    d.kind = DraftKind::OpenUrl;
+                    d.target = target.clone();
+                }
+                Action::ToggleSmartShift => {
+                    d.kind = DraftKind::SmartShift;
+                }
+                Action::None => {
+                    d.kind = DraftKind::None;
+                }
+            }
+        }
+        d
+    }
+
+    fn action(&self) -> Option<Action> {
+        match self.kind {
+            DraftKind::Keystroke => {
+                let code = self.code.clone()?;
+                let modifiers = self.modifiers.clone();
+                let label = actions::keystroke_label(&code, &modifiers);
+                Some(Action::Keystroke {
+                    code,
+                    modifiers,
+                    label,
+                })
+            }
+            DraftKind::OpenApp => {
+                let target = self.target.trim().to_string();
+                if target.is_empty() {
+                    None
+                } else {
+                    Some(Action::OpenApp {
+                        target,
+                        label: String::new(),
+                    })
+                }
+            }
+            DraftKind::OpenUrl => {
+                let target = self.target.trim().to_string();
+                if target.is_empty() {
+                    None
+                } else {
+                    Some(Action::OpenUrl {
+                        target,
+                        label: String::new(),
+                    })
+                }
+            }
+            DraftKind::SmartShift => Some(Action::ToggleSmartShift),
+            DraftKind::None => Some(Action::None),
+        }
+    }
+}
+
+struct Toast {
+    kind: &'static str,
+    message: String,
+    until: Instant,
+}
+
+pub struct LogiApp {
+    backend: Backend,
+    state: Option<AppStateView>,
+    page: Page,
+    selected_cid: Option<u16>,
+    editing: bool,
+    hovered_row: Option<u16>,
+    show_labels: bool,
+    draft: Draft,
+    capturing: bool,
+    busy: bool,
+    onboarding_dismissed: bool,
+    show_onboarding: bool,
+    onboarding_key: String,
+    confirm_restore: bool,
+    toast: Option<Toast>,
+    was_focused: bool,
+    focus_seen: bool,
+}
+
+impl LogiApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let backend = Backend::spawn(cc.egui_ctx.clone());
+        backend.send(UiCommand::Refresh);
+        Self {
+            backend,
+            state: None,
+            page: Page::Buttons,
+            selected_cid: None,
+            editing: false,
+            hovered_row: None,
+            show_labels: true,
+            draft: Draft::from_mapping(None),
+            capturing: false,
+            busy: false,
+            onboarding_dismissed: false,
+            show_onboarding: false,
+            onboarding_key: String::new(),
+            confirm_restore: false,
+            toast: None,
+            was_focused: false,
+            focus_seen: false,
+        }
+    }
+
+    fn set_toast(&mut self, kind: &'static str, message: impl Into<String>) {
+        self.toast = Some(Toast {
+            kind,
+            message: message.into(),
+            until: Instant::now() + Duration::from_millis(3600),
+        });
+    }
+
+    fn poll_backend(&mut self, ctx: &Context) {
+        let mut messages = Vec::new();
+        while let Some(msg) = self.backend.try_recv() {
+            messages.push(msg);
+        }
+        for msg in messages {
+            match msg {
+                UiMessage::State(state) => self.apply_state(state),
+                UiMessage::Toast { kind, message } => self.set_toast(kind, message),
+                UiMessage::BusyDone => self.busy = false,
+            }
+        }
+        if let Some(t) = &self.toast {
+            if Instant::now() >= t.until {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+    }
+
+    fn apply_state(&mut self, next: AppStateView) {
+        let first = self.state.is_none();
+        let ready =
+            next.connected && next.permissions.listen_granted && next.permissions.accessibility;
+        let key = format!(
+            "{}|{}|{}",
+            next.permissions.listen_granted, next.permissions.accessibility, next.connected
+        );
+        if !ready {
+            if first || key != self.onboarding_key {
+                self.onboarding_key = key;
+                if !self.onboarding_dismissed {
+                    self.show_onboarding = true;
+                }
+            }
+        } else {
+            self.onboarding_key = key;
+            self.onboarding_dismissed = false;
+            self.show_onboarding = false;
+        }
+
+        // Keep edits through background refreshes. Drop the draft if the
+        // device disconnects or stops reporting the selected control.
+        if self.selected_cid.is_some_and(|cid| {
+            !next.connected || !ordered_controls(&next).iter().any(|c| c.cid == cid)
+        }) {
+            self.selected_cid = None;
+            self.editing = false;
+            self.capturing = false;
+            self.hovered_row = None;
+            self.draft = Draft::from_mapping(None);
+        }
+        self.state = Some(next);
+    }
+
+    fn select_control(&mut self, cid: u16) {
+        let mapping = self
+            .state
+            .as_ref()
+            .and_then(|s| s.mappings.iter().find(|m| m.cid == cid));
+        self.selected_cid = Some(cid);
+        self.editing = true;
+        self.draft = Draft::from_mapping(mapping);
+        self.capturing = false;
+    }
+
+    fn handle_capture(&mut self, ctx: &Context) {
+        if !self.capturing {
+            return;
+        }
+        let (events, mods, focused) = ctx.input(|i| (i.events.clone(), i.modifiers, i.focused));
+        if !focused {
+            return;
+        }
+        for event in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if let Some(code) = egui_key_to_code(key) {
+                    self.draft.kind = DraftKind::Keystroke;
+                    self.draft.code = Some(code.to_string());
+                    self.draft.modifiers = modifiers_to_vec(modifiers);
+                    self.draft.target.clear();
+                    self.capturing = false;
+                    break;
+                }
+            }
+        }
+        if self.capturing {
+            self.draft.modifiers = modifiers_to_vec(mods);
+        }
+    }
+
+    fn request_permission(&mut self, kind: &str) {
+        match kind {
+            "listen" | "input_monitoring" => {
+                permissions::request_listen_access();
+            }
+            "accessibility" => {
+                permissions::request_accessibility();
+            }
+            "all" => {
+                permissions::request_listen_access();
+                permissions::request_accessibility();
+            }
+            _ => {}
+        }
+        self.backend.send(UiCommand::Refresh);
+        self.set_toast(
+            "info",
+            "已发出授权请求。请在系统设置里打开 Logi Mouse 对应开关，然后回到本应用。",
+        );
+    }
+
+    fn open_privacy(&mut self, kind: &str) {
+        if let Err(e) = permissions::open_privacy_settings(kind) {
+            self.set_toast("error", e);
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.backend.send(UiCommand::Refresh);
+    }
+
+    pub fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_backend(ctx);
+        self.handle_capture(ctx);
+
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused && self.focus_seen {
+            self.backend.send(UiCommand::Refresh);
+        }
+        self.was_focused = focused;
+        self.focus_seen = true;
+
+        let Some(state) = self.state.clone() else {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(BG))
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("正在启动 Logi Mouse…")
+                                .font(prop(14.0))
+                                .color(MUTED),
+                        );
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        };
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG))
+            .show(ctx, |ui| self.workspace(ui, &state));
+        self.modals_ui(ctx, &state);
+        self.toast_ui(ctx);
+
+        if self.capturing {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+}
+
+fn primary_button(ui: &mut Ui, text: &str, width: f32, enabled: bool) -> egui::Response {
+    let fill = ACCENT;
+    let text_color = ACCENT_DARK;
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(text).font(bold(12.5)).color(text_color))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(width, 33.0)),
+    )
+}
+
+fn ghost_button(ui: &mut Ui, text: &str, width: f32, enabled: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(text).font(prop(12.5)).color(TEXT_SOFT))
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(width, 33.0)),
+    )
+}
+
+fn soft_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(text).font(prop(12.5)).color(ACCENT))
+            .fill(accent_a(25))
+            .stroke(Stroke::new(1.0, accent_a(46)))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(width, 30.0)),
+    )
+}
+
+fn danger_soft_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(text).font(prop(12.5)).color(DANGER))
+            .fill(Color32::from_rgba_unmultiplied(255, 117, 107, 20))
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 117, 107, 44),
+            ))
+            .corner_radius(CornerRadius::same(9))
+            .min_size(Vec2::new(width, 32.0)),
+    )
+}
+
+fn small_chip(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(text).font(prop(11.5)).color(if active {
+            ACCENT_SOFT
+        } else {
+            TEXT_SOFT
+        }))
+        .fill(if active { accent_a(24) } else { FIELD })
+        .stroke(Stroke::new(1.0, if active { accent_a(65) } else { LINE }))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(0.0, 26.0)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn tiny_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
+    Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).font(prop(11.0)).color(fg));
+        });
+}
+
+fn modifiers_to_vec(mods: egui::Modifiers) -> Vec<String> {
+    let mut out = Vec::new();
+    if mods.ctrl {
+        out.push("ctrl".to_string());
+    }
+    if mods.alt {
+        out.push("alt".to_string());
+    }
+    if mods.shift {
+        out.push("shift".to_string());
+    }
+    if mods.command || mods.mac_cmd {
+        out.push("meta".to_string());
+    }
+    out
+}
+
+fn egui_key_to_code(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::A => "KeyA",
+        Key::B => "KeyB",
+        Key::C => "KeyC",
+        Key::D => "KeyD",
+        Key::E => "KeyE",
+        Key::F => "KeyF",
+        Key::G => "KeyG",
+        Key::H => "KeyH",
+        Key::I => "KeyI",
+        Key::J => "KeyJ",
+        Key::K => "KeyK",
+        Key::L => "KeyL",
+        Key::M => "KeyM",
+        Key::N => "KeyN",
+        Key::O => "KeyO",
+        Key::P => "KeyP",
+        Key::Q => "KeyQ",
+        Key::R => "KeyR",
+        Key::S => "KeyS",
+        Key::T => "KeyT",
+        Key::U => "KeyU",
+        Key::V => "KeyV",
+        Key::W => "KeyW",
+        Key::X => "KeyX",
+        Key::Y => "KeyY",
+        Key::Z => "KeyZ",
+        Key::Num0 => "Digit0",
+        Key::Num1 => "Digit1",
+        Key::Num2 => "Digit2",
+        Key::Num3 => "Digit3",
+        Key::Num4 => "Digit4",
+        Key::Num5 => "Digit5",
+        Key::Num6 => "Digit6",
+        Key::Num7 => "Digit7",
+        Key::Num8 => "Digit8",
+        Key::Num9 => "Digit9",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Tab => "Tab",
+        Key::Escape => "Escape",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowLeft => "ArrowLeft",
+        Key::ArrowRight => "ArrowRight",
+        Key::ArrowUp => "ArrowUp",
+        Key::ArrowDown => "ArrowDown",
+        Key::Minus => "Minus",
+        Key::Equals => "Equal",
+        Key::OpenBracket => "BracketLeft",
+        Key::CloseBracket => "BracketRight",
+        Key::Backslash => "Backslash",
+        Key::Semicolon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::Backtick => "Backquote",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::F13 => "F13",
+        Key::F14 => "F14",
+        Key::F15 => "F15",
+        Key::F16 => "F16",
+        Key::F17 => "F17",
+        Key::F18 => "F18",
+        Key::F19 => "F19",
+        Key::F20 => "F20",
+        _ => return None,
+    })
+}
+
+fn cap_label(code: &str) -> String {
+    match code {
+        "Space" => "Space".into(),
+        "Enter" => "↩".into(),
+        "Tab" => "⇥".into(),
+        "Escape" => "Esc".into(),
+        "Backspace" => "⌫".into(),
+        "Delete" => "⌦".into(),
+        "ArrowLeft" => "←".into(),
+        "ArrowRight" => "→".into(),
+        "ArrowUp" => "↑".into(),
+        "ArrowDown" => "↓".into(),
+        "PageUp" => "Page Up".into(),
+        "PageDown" => "Page Down".into(),
+        "Minus" => "-".into(),
+        "Equal" => "=".into(),
+        "BracketLeft" => "[".into(),
+        "BracketRight" => "]".into(),
+        "Backslash" => "\\".into(),
+        "Semicolon" => ";".into(),
+        "Quote" => "'".into(),
+        "Backquote" => "`".into(),
+        "Comma" => ",".into(),
+        "Period" => ".".into(),
+        "Slash" => "/".into(),
+        other => {
+            if let Some(rest) = other.strip_prefix("Key") {
+                rest.to_string()
+            } else if let Some(rest) = other.strip_prefix("Digit") {
+                rest.to_string()
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+fn slot_order(slot: &str) -> u8 {
+    match slot {
+        "left" => 0,
+        "right" => 1,
+        "middle" => 2,
+        "forward" => 3,
+        "back" => 4,
+        "gesture" => 5,
+        "modeshift" => 6,
+        "thumb_up" => 7,
+        "thumb_down" => 8,
+        _ => 9,
+    }
+}
+
+fn ordered_controls(state: &AppStateView) -> Vec<ControlView> {
+    let mut controls: Vec<ControlView> = state
+        .device
+        .as_ref()
+        .map(|d| d.controls.clone())
+        .unwrap_or_default();
+    // The firmware's read-only virtual control (0x00D7) is not a physical
+    // button the user can press; keep it in the Device-status HID++ inventory
+    // but out of the clean 1–9 customization list.
+    controls.retain(|c| !c.virtual_key);
+    // The side thumb wheel is a high-resolution axis (HID++ THUMB_WHEEL
+    // 0x2150), not a button in REPROG_CONTROLS_V4. Present its two directions
+    // as first-class, configurable controls after the firmware buttons.
+    if state.thumbwheel.available {
+        for cid in [engine::CID_THUMB_UP, engine::CID_THUMB_DOWN] {
+            let (name, role, slot) = engine::control_meta(cid);
+            controls.push(ControlView {
+                index: if cid == engine::CID_THUMB_UP {
+                    254
+                } else {
+                    255
+                },
+                cid,
+                cid_hex: format!("0x{cid:04X}"),
+                task_id: 0,
+                name,
+                role,
+                slot,
+                flags: 0,
+                flags_list: vec!["高分辨率拇指滚轮".to_string(), "按方向映射".to_string()],
+                divertable: true,
+                virtual_key: false,
+                reserved: false,
+                manageable: true,
+                mapping_flags: if state.thumbwheel.diverted { 1 } else { 0 },
+                mapped_to: cid,
+                diverted: state.thumbwheel.diverted,
+            });
+        }
+    }
+    controls.sort_by_key(|c| (slot_order(&c.slot), c.cid));
+    controls
+}
+
+fn slot_icon(slot: &str) -> Icon {
+    match slot {
+        "left" | "right" | "middle" => Icon::Mouse,
+        "forward" => Icon::ChevronRight,
+        "back" => Icon::ChevronRight,
+        "gesture" => Icon::Finger,
+        "modeshift" => Icon::Bolt,
+        "thumb_up" => Icon::WheelUp,
+        "thumb_down" => Icon::WheelDown,
+        _ => Icon::Grid,
+    }
+}
+
+fn action_label(action: &Action) -> String {
+    action.label()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+impl eframe::App for LogiApp {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        LogiApp::update(self, ctx, frame);
+    }
+}

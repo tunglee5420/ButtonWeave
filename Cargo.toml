@@ -1,0 +1,20 @@
+[package]
+name = "logi-mouse"
+version = "0.1.0"
+description = "A fast, native egui/eframe Logi Options+ alternative for MX Master 3S on macOS"
+authors = ["Litao"]
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
