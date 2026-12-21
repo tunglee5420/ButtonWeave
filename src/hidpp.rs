@@ -1,10 +1,13 @@
-//! HID++ 2.0 protocol helpers for the Logitech MX Master 3S.
+//! HID++ 2.0 protocol helpers for Logitech MX Master 3, 3S, and 4.
 //! Transport (IOHIDManager) lives in `iohid.rs`.
 
 pub use crate::iohid::{HidEvent, Hidpp};
 
 pub const LOGI_VID: u16 = 0x046d;
+pub const MX_MASTER_3_PID: u16 = 0xb023;
 pub const MX_MASTER_3S_PID: u16 = 0xb034;
+pub const MX_MASTER_4_PID: u16 = 0xb042;
+pub const SUPPORTED_PRODUCT_IDS: [u16; 3] = [MX_MASTER_3_PID, MX_MASTER_3S_PID, MX_MASTER_4_PID];
 pub const VENDOR_USAGE_PAGE: u16 = 0xff43;
 pub const VENDOR_USAGE: u16 = 0x0202;
 
@@ -126,7 +129,7 @@ impl DeviceSession {
 
     pub fn read_meta(&self, transport: &Hidpp) -> DeviceMeta {
         let name = read_device_name(transport, &self.features)
-            .unwrap_or_else(|| "MX Master 3S".to_string());
+            .unwrap_or_else(|| product_name(transport.product_id()).to_string());
         let firmware = read_firmware(transport, &self.features);
         let (battery_percent, battery_status, charging) = read_battery(transport, &self.features);
         DeviceMeta {
@@ -244,6 +247,27 @@ impl DeviceSession {
             return Err("设备没有确认拇指滚轮设置".to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn supported_mx_models_are_named_by_bluetooth_product_id() {
+        assert_eq!(product_name(0xb023), "MX Master 3");
+        assert_eq!(product_name(0xb034), "MX Master 3S");
+        assert_eq!(product_name(0xb042), "MX Master 4");
+    }
+}
+
+pub fn product_name(product_id: u16) -> &'static str {
+    match product_id {
+        MX_MASTER_3_PID => "MX Master 3",
+        MX_MASTER_3S_PID => "MX Master 3S",
+        MX_MASTER_4_PID => "MX Master 4",
+        _ => "MX Master",
     }
 }
 

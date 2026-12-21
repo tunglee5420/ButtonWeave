@@ -109,7 +109,7 @@ impl LogiApp {
                     state
                         .notice
                         .as_deref()
-                        .unwrap_or("请确认已授予输入监控权限，并且 MX Master 3S 已通过蓝牙连接。"),
+                        .unwrap_or("请确认已授予输入监控权限，并且 MX Master 3、3S 或 4 已通过蓝牙连接。"),
                     prop(11.0),
                     MUTED,
                     360.0,
@@ -918,12 +918,12 @@ impl LogiApp {
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Logi Mouse · Rust / egui 原生重写版").font(prop(11.5)).color(TEXT));
+                        ui.label(RichText::new("ButtonWeave · Rust / egui 原生重写版").font(prop(11.5)).color(TEXT));
                         tiny_badge(ui, &format!("v{}", state.app_version), LINE, MUTED);
                     });
                     ui.add(
                         Label::new(
-                            RichText::new("非 Logitech 官方产品。仅面向 MX Master 3S 系列，通过公开的 HID++ 2.0 协议在本地与鼠标通信。不包含遥测、账号或云同步。")
+                            RichText::new("非 Logitech 官方产品。面向 MX Master 3、3S 和 4，通过公开的 HID++ 2.0 协议在本地与鼠标通信。不包含遥测、账号或云同步。")
                                 .font(prop(11.0))
                                 .color(MUTED),
                         )
@@ -1007,13 +1007,13 @@ impl LogiApp {
                                     let (step_label, title, lead): (&str, &str, String) = match step {
                                         0 => (
                                             "第 1 步 / 共 3 步  ·  输入监控",
-                                            "先让 Logi Mouse 读取鼠标",
-                                            "Logi Mouse 通过 macOS 的“输入监控”权限打开鼠标的 HID++ 接口。授权后即可读取电量、识别按键并拦截侧键。".to_string(),
+                                            "先让 ButtonWeave 读取鼠标",
+                                            "ButtonWeave 通过 macOS 的“输入监控”权限打开鼠标的 HID++ 接口。授权后即可读取电量、识别按键并拦截侧键。".to_string(),
                                         ),
                                         1 => (
                                             "第 2 步 / 共 3 步  ·  蓝牙连接",
                                             "正在等待鼠标连接",
-                                            state.notice.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "请确认 MX Master 3S 已通过蓝牙连接并已唤醒鼠标，然后点击“重新检测”。".to_string()),
+                                            state.notice.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "请确认 MX Master 3、3S 或 4 已通过蓝牙连接并已唤醒鼠标，然后点击“重新检测”。".to_string()),
                                         ),
                                         _ => (
                                             "第 3 步 / 共 3 步  ·  辅助功能",
@@ -1028,8 +1028,8 @@ impl LogiApp {
                                     ui.add_space(8.0);
 
                                     let items = [
-                                        ("授权“输入监控”", listen, step == 0, "仅用于 Logi Mouse 自己的 HID++ 通信"),
-                                        ("连接 MX Master 3S", state.connected, step == 1, "保持系统蓝牙连接，鼠标已唤醒"),
+                                        ("授权“输入监控”", listen, step == 0, "仅用于 ButtonWeave 自己的 HID++ 通信"),
+                                        ("连接 MX Master 3 / 3S / 4", state.connected, step == 1, "保持系统蓝牙连接，鼠标已唤醒"),
                                         ("允许发送快捷键", ax, step == 2, "用于合成 ⌘C、⌘⇧4 等组合键"),
                                     ];
                                     for (i, (label, done, active, sub)) in items.iter().enumerate() {
@@ -1100,9 +1100,9 @@ impl LogiApp {
                                     });
                                     ui.add_space(2.0);
                                     let tip = match step {
-                                        0 => "列表中没有 Logi Mouse 时，点「＋」从“应用程序”添加。授权后请重新检测。",
+                                        0 => "列表中没有 ButtonWeave 时，点「＋」从“应用程序”添加。授权后请重新检测。",
                                         1 => "如果系统还没有列出鼠标，请先点一下鼠标按键，或重新开关它的蓝牙连接。",
-                                        _ => "点击后按 macOS 提示前往“隐私与安全性 → 辅助功能”，打开 Logi Mouse 的开关。",
+                                        _ => "点击后按 macOS 提示前往“隐私与安全性 → 辅助功能”，打开 ButtonWeave 的开关。",
                                     };
                                     ui.label(RichText::new(tip).font(prop(11.0)).color(MUTED));
                                 });

@@ -203,7 +203,7 @@ fn capture_thread(
         if port.is_null() {
             let _ = Box::from_raw(ctx_ptr as *mut TapContext);
             let _ = ready_tx.send(Err(
-                "无法创建键盘捕获 Tap。请确认 Logi Mouse 已获得“辅助功能”权限。".to_string(),
+                "无法创建键盘捕获 Tap。请确认 ButtonWeave 已获得“辅助功能”权限。".to_string(),
             ));
             return;
         }

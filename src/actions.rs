@@ -144,7 +144,7 @@ pub fn execute_action(action: &Action) -> Result<String, String> {
             Ok(format!("已打开 {target}"))
         }
         Action::ToggleSmartShift => {
-            Err("“切换滚轮阻尼”需要通过已连接鼠标的 Logi Mouse 引擎执行".to_string())
+            Err("“切换滚轮阻尼”需要通过已连接鼠标的 ButtonWeave 引擎执行".to_string())
         }
         Action::DoubleClick => {
             post_double_click()?;
@@ -175,7 +175,7 @@ fn post_double_click() -> Result<(), String> {
         return Err("需要“辅助功能”权限才能模拟鼠标点击。请回到首页开启该权限后重试。".into());
     }
     if !access.post_events {
-        return Err("macOS 尚未允许当前版本发送鼠标事件。请在辅助功能中确认授权后重启 Logi Mouse。".into());
+        return Err("macOS 尚未允许当前版本发送鼠标事件。请在辅助功能中确认授权后重启 ButtonWeave。".into());
     }
     unsafe {
         let source = CGEventSourceCreate(1);
@@ -211,7 +211,7 @@ fn post_keystroke(code: &str, modifiers: &[String]) -> Result<(), String> {
         return Err("需要“辅助功能”权限才能发送快捷键。请回到首页开启该权限后重试。".to_string());
     }
     if !access.post_events {
-        return Err("macOS 尚未允许当前版本发送按键。请在辅助功能中确认授权后重启 Logi Mouse。".into());
+        return Err("macOS 尚未允许当前版本发送按键。请在辅助功能中确认授权后重启 ButtonWeave。".into());
     }
     let keycode = keycode_for(code).ok_or_else(|| format!("不支持的按键：{code}"))?;
     let sequence = keystroke_sequence(keycode, modifiers);

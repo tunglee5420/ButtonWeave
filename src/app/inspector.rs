@@ -257,7 +257,7 @@ impl LogiApp {
                     } else if !access.post_events {
                         ui.label(
                             RichText::new(
-                                "macOS 尚未允许发送事件，请确认辅助功能授权后重启 Logi Mouse。",
+                                "macOS 尚未允许发送事件，请确认辅助功能授权后重启 ButtonWeave。",
                             )
                             .size(11.0)
                             .color(WARN),

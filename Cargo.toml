@@ -1,7 +1,7 @@
 [package]
-name = "logi-mouse"
-version = "0.1.0"
-description = "A fast, native egui/eframe Logi Options+ alternative for MX Master 3S on macOS"
+name = "buttonweave"
+version = "1.0.0"
+description = "A native macOS button and gesture mapper for supported MX Master mice"
 authors = ["Litao"]
 edition = "2021"
 

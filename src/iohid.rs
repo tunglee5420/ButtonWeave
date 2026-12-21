@@ -16,9 +16,11 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use crate::hidpp::SUPPORTED_PRODUCT_IDS;
 
 type CFAllocatorRef = *const c_void;
 type CFDictionaryRef = *const c_void;
+type CFArrayRef = *const c_void;
 type CFNumberRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFRunLoopRef = *mut c_void;
@@ -50,7 +52,7 @@ type IOHIDDeviceCallback =
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
     fn IOHIDManagerCreate(allocator: CFAllocatorRef, options: IOOptionBits) -> IOHIDManagerRef;
-    fn IOHIDManagerSetDeviceMatching(manager: IOHIDManagerRef, matching: CFDictionaryRef);
+    fn IOHIDManagerSetDeviceMatchingMultiple(manager: IOHIDManagerRef, matching: CFArrayRef);
     fn IOHIDManagerRegisterDeviceMatchingCallback(
         manager: IOHIDManagerRef,
         callback: IOHIDDeviceCallback,
@@ -85,6 +87,7 @@ extern "C" {
         report: *const u8,
         report_length: CFIndex,
     ) -> IOReturn;
+    fn IOHIDDeviceGetProperty(device: IOHIDDeviceRef, key: CFStringRef) -> *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -100,6 +103,7 @@ extern "C" {
         number_type: i32,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    fn CFNumberGetValue(number: CFNumberRef, number_type: i32, value_ptr: *mut c_void) -> u8;
     fn CFDictionaryCreate(
         allocator: CFAllocatorRef,
         keys: *const *const c_void,
@@ -108,6 +112,12 @@ extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> CFDictionaryRef;
+    fn CFArrayCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        callbacks: *const c_void,
+    ) -> CFArrayRef;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopRunInMode(
         mode: CFStringRef,
@@ -117,6 +127,7 @@ extern "C" {
     static kCFRunLoopDefaultMode: CFStringRef;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
+    static kCFTypeArrayCallBacks: u8;
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +153,7 @@ struct Pending {
 
 struct IoContext {
     device: Option<IOHIDDeviceRef>,
+    product_id: Option<u16>,
     pending: VecDeque<Pending>,
     event_tx: Sender<HidEvent>,
     removed: bool,
@@ -224,6 +236,7 @@ extern "C" fn device_matched_cb(
     let cell = unsafe { &*(context as *const RefCell<IoContext>) };
     if let Ok(mut ctx) = cell.try_borrow_mut() {
         if ctx.device.is_none() && !ctx.removed {
+            ctx.product_id = device_product_id(device);
             ctx.device = Some(device);
         }
     }
@@ -276,30 +289,32 @@ extern "C" fn input_report_cb(
 pub struct Hidpp {
     cmd_tx: Sender<IoCommand>,
     device_index: u8,
+    product_id: u16,
     next_swid: AtomicU8,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Hidpp {
-    /// Create an IOHIDManager-based transport for an MX Master 3S and return the
+    /// Create an IOHIDManager-based transport for a supported MX Master and return the
     /// notification channel. The manager is bound to VendorID/ProductID only, so
     /// macOS keeps routing standard mouse reports to the system cursor.
     pub fn open() -> Result<(Hidpp, Receiver<HidEvent>), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<IoCommand>();
         let (event_tx, event_rx) = mpsc::channel::<HidEvent>();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u8, String>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u8, u16), String>>(1);
         let join = thread::Builder::new()
             .name("hidpp-io".to_string())
             .spawn(move || io_thread(cmd_rx, event_tx, ready_tx))
             .map_err(|e| format!("启动 HID 线程失败：{e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_millis(4000)) {
-            Ok(Ok(device_index)) => {
+            Ok(Ok((device_index, product_id))) => {
                 eprintln!("[hidpp] connected on device index 0x{device_index:02x} (IOHIDManager)");
                 Ok((
                     Hidpp {
                         cmd_tx,
                         device_index,
+                        product_id,
                         next_swid: AtomicU8::new(8),
                         thread: Mutex::new(Some(join)),
                     },
@@ -320,6 +335,10 @@ impl Hidpp {
 
     pub fn device_index(&self) -> u8 {
         self.device_index
+    }
+
+    pub fn product_id(&self) -> u16 {
+        self.product_id
     }
 
     fn next_sw_id(&self) -> u8 {
@@ -379,9 +398,9 @@ impl Drop for Hidpp {
     }
 }
 
-fn make_matching_dict() -> CFDictionaryRef {
+fn make_matching_dict(pid: u16) -> CFDictionaryRef {
     let vid = 0x046du16 as i32;
-    let pid = 0xb034u16 as i32;
+    let pid = pid as i32;
     let vid_key = CString::new("VendorID").unwrap();
     let pid_key = CString::new("ProductID").unwrap();
     unsafe {
@@ -420,6 +439,42 @@ fn make_matching_dict() -> CFDictionaryRef {
         CFRelease(n1);
         CFRelease(n2);
         dict
+    }
+}
+
+fn make_matching_array() -> CFArrayRef {
+    let dicts = SUPPORTED_PRODUCT_IDS.map(make_matching_dict);
+    if dicts.iter().any(|dict| dict.is_null()) {
+        for dict in dicts.into_iter().filter(|dict| !dict.is_null()) {
+            unsafe { CFRelease(dict) };
+        }
+        return std::ptr::null();
+    }
+    let array = unsafe {
+        CFArrayCreate(
+            std::ptr::null(),
+            dicts.as_ptr() as *const *const c_void,
+            dicts.len() as CFIndex,
+            &kCFTypeArrayCallBacks as *const u8 as *const c_void,
+        )
+    };
+    for dict in dicts {
+        unsafe { CFRelease(dict) };
+    }
+    array
+}
+
+fn device_product_id(device: IOHIDDeviceRef) -> Option<u16> {
+    let key = CString::new("ProductID").ok()?;
+    unsafe {
+        let key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if key.is_null() { return None; }
+        let number = IOHIDDeviceGetProperty(device, key);
+        CFRelease(key);
+        if number.is_null() { return None; }
+        let mut value = 0i32;
+        (CFNumberGetValue(number, K_CF_NUMBER_SINT32, &mut value as *mut i32 as *mut c_void) != 0)
+            .then_some(value as u16)
     }
 }
 
@@ -511,15 +566,15 @@ fn probe_request(
 fn io_thread(
     cmd_rx: Receiver<IoCommand>,
     event_tx: Sender<HidEvent>,
-    ready_tx: SyncSender<Result<u8, String>>,
+    ready_tx: SyncSender<Result<(u8, u16), String>>,
 ) {
     let manager = unsafe { IOHIDManagerCreate(std::ptr::null(), K_IOHID_OPTIONS_NONE) };
     if manager.is_null() {
         let _ = ready_tx.send(Err("无法创建 IOHIDManager".to_string()));
         return;
     }
-    let dict = make_matching_dict();
-    if dict.is_null() {
+    let matches = make_matching_array();
+    if matches.is_null() {
         unsafe {
             CFRelease(manager);
         }
@@ -527,12 +582,13 @@ fn io_thread(
         return;
     }
     unsafe {
-        IOHIDManagerSetDeviceMatching(manager, dict);
-        CFRelease(dict);
+        IOHIDManagerSetDeviceMatchingMultiple(manager, matches);
+        CFRelease(matches);
     }
 
     let ctx = Rc::new(RefCell::new(IoContext {
         device: None,
+        product_id: None,
         pending: VecDeque::new(),
         event_tx,
         removed: false,
@@ -571,7 +627,7 @@ fn io_thread(
     if ctx.borrow().device.is_none() || ctx.borrow().removed {
         cleanup_manager(manager, ctx_ptr, true);
         let _ = ready_tx.send(Err(
-            "未发现 MX Master 3S 的 HID 接口。请确认鼠标已通过蓝牙连接并被唤醒。".to_string(),
+            "未发现受支持的 MX Master 3 / 3S / 4 HID++ 接口。请确认鼠标已通过蓝牙连接并被唤醒。".to_string(),
         ));
         return;
     }
@@ -605,7 +661,8 @@ fn io_thread(
         return;
     };
 
-    if ready_tx.send(Ok(device_index)).is_err() {
+    let product_id = ctx.borrow().product_id.unwrap_or(0);
+    if ready_tx.send(Ok((device_index, product_id))).is_err() {
         cleanup_manager(manager, ctx_ptr, true);
         return;
     }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and package a local ad-hoc signed Logi Mouse.app.
+# Build and package a local ad-hoc signed ButtonWeave.app.
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -8,9 +8,12 @@ cd "$(dirname "$0")/.."
 echo "==> cargo build --release"
 cargo build --release
 
-APP="dist/Logi Mouse.app"
+echo "==> build macOS app icon"
+python3 scripts/build-icon.py
+
+APP="dist/ButtonWeave.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "target/release/logi-mouse" "$APP/Contents/MacOS/logi-mouse"
+cp "target/release/buttonweave" "$APP/Contents/MacOS/buttonweave"
 cp "packaging/Info.plist" "$APP/Contents/Info.plist"
 cp "icons/icon.icns" "$APP/Contents/Resources/icon.icns"
 

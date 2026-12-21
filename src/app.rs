@@ -436,7 +436,7 @@ impl LogiApp {
         self.backend.send(UiCommand::Refresh);
         self.set_toast(
             "info",
-            "已发出授权请求。请在系统设置里打开 Logi Mouse 对应开关，然后回到本应用。",
+            "已发出授权请求。请在系统设置里打开 ButtonWeave 对应开关，然后回到本应用。",
         );
     }
 
@@ -474,7 +474,7 @@ impl LogiApp {
                 .show(ctx, |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("正在启动 Logi Mouse…")
+                            RichText::new("正在启动 ButtonWeave…")
                                 .font(prop(14.0))
                                 .color(MUTED),
                         );

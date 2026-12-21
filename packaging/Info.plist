@@ -5,11 +5,11 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>Logi Mouse</string>
+  <string>ButtonWeave</string>
   <key>CFBundleName</key>
-  <string>Logi Mouse</string>
+  <string>ButtonWeave</string>
   <key>CFBundleExecutable</key>
-  <string>logi-mouse</string>
+  <string>buttonweave</string>
   <key>CFBundleIdentifier</key>
   <string>com.litao.logimouse</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -17,7 +17,7 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>1.0.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>CFBundleIconFile</key>
@@ -31,11 +31,11 @@
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSInputMonitoringUsageDescription</key>
-  <string>Logi Mouse 需要访问鼠标的 HID++ 接口，以读取电量和按键，并把你选择的侧键或手势键拦截为自定义快捷键。不会记录键盘输入。</string>
+  <string>ButtonWeave 需要访问鼠标的 HID++ 接口，以读取电量和按键，并把你选择的侧键或手势键拦截为自定义快捷键。不会记录键盘输入。</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Logi Mouse 通过蓝牙与 MX Master 3S 鼠标通信，读取电量和按键状态。</string>
+  <string>ButtonWeave 通过蓝牙与 MX Master 3、3S 和 4 鼠标通信，读取电量和按键状态。</string>
   <key>NSHumanReadableCopyright</key>
-  <string>非 Logitech 官方产品。MX Master 3S 是 Logitech 的商标。</string>
+  <string>非 Logitech 官方产品。MX Master 是 Logitech 的商标。</string>
 </dict>
 </plist>
 
