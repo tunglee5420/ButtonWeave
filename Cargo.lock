@@ -135,6 +135,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "buttonweave"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "winit",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1078,21 +1093,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "logi-mouse"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "eframe",
- "image",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "serde",
- "serde_json",
- "tray-icon",
- "winit",
-]
 
 [[package]]
 name = "memchr"

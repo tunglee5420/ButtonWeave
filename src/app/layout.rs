@@ -69,7 +69,7 @@ impl LogiApp {
         p.text(
             pos2(logo.right() + 10.0, cy),
             Align2::LEFT_CENTER,
-            "Logi Mouse",
+            "ButtonWeave",
             bold(17.0),
             TEXT,
         );
@@ -215,7 +215,7 @@ impl LogiApp {
             .device
             .as_ref()
             .map(|d| d.name.as_str())
-            .unwrap_or("MX Master 3S");
+            .unwrap_or("MX Master 3 / 3S / 4");
         let controls = ordered_controls(state);
         let online = !controls.is_empty() && state.connected;
         let title_y = device.top() + 32.0;

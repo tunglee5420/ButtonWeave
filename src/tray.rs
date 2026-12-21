@@ -40,7 +40,7 @@ impl Tray {
         let (sender, events) = mpsc::channel();
         let show = MenuItem::with_id(SHOW_ID, "显示主窗口", true, None);
         let login = CheckMenuItem::with_id(LOGIN_ID, "登录时启动", true, false, None);
-        let quit = MenuItem::with_id(QUIT_ID, "退出 Logi Mouse", true, None);
+        let quit = MenuItem::with_id(QUIT_ID, "退出 ButtonWeave", true, None);
         let menu = Menu::with_items(&[&show, &login, &PredefinedMenuItem::separator(), &quit])
             .map_err(|e| format!("创建菜单失败：{e}"))?;
         let icon = load_icon().ok_or_else(|| "读取菜单栏图标失败".to_string())?;
@@ -50,7 +50,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_id("logi-mouse-tray")
             .with_menu(Box::new(menu))
-            .with_tooltip("Logi Mouse")
+            .with_tooltip("ButtonWeave")
             .with_icon_templated(icon)
             .with_autosave_name("com.litao.logimouse.statusitem")
             .with_menu_on_left_click(true)

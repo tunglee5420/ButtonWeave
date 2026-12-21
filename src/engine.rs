@@ -19,7 +19,7 @@ pub const CID_BACK: u16 = 0x0053;
 pub const CID_FORWARD: u16 = 0x0056;
 pub const CID_GESTURE: u16 = 0x00c3;
 pub const CID_SMART_SHIFT: u16 = 0x00c4;
-/// Synthetic control IDs used only inside Logi Mouse for the two directions of
+/// Synthetic control IDs used only inside ButtonWeave for the two directions of
 /// the side thumb wheel (a HIRES/THUMB_WHEEL axis, not a HID++ button CID).
 pub const CID_THUMB_UP: u16 = 0xff01;
 pub const CID_THUMB_DOWN: u16 = 0xff02;
@@ -126,16 +126,17 @@ fn build_device_view(
     meta: &DeviceMeta,
     controls: &[RawControl],
     device_index: u8,
+    product_id: u16,
 ) -> DeviceView {
     DeviceView {
         name: meta.name.clone(),
         vendor_id: 0x046d,
-        product_id: 0xb034,
+        product_id,
         transport: "Bluetooth 低功耗".to_string(),
         device_index,
         battery: battery_from_meta(meta),
         firmware: meta.firmware.clone(),
-        protocol_version: "HID++ 2.0".to_string(),
+        protocol_version: "HID++".to_string(),
         controls: controls.iter().map(build_control_view).collect(),
     }
 }
@@ -237,7 +238,7 @@ impl Engine {
         engine.log(
             "info",
             format!(
-                "Logi Mouse 已启动；配置中有 {mapping_count} 个按键映射，等待连接鼠标"
+                "ButtonWeave 已启动；配置中有 {mapping_count} 个按键映射，等待连接鼠标"
             ),
         );
         engine
@@ -498,6 +499,7 @@ impl Engine {
             self.meta.as_ref().unwrap(),
             &controls,
             self.transport.as_ref().unwrap().device_index(),
+            self.transport.as_ref().unwrap().product_id(),
         ));
         self.applied.clear();
         self.tw_available = tw_available;
@@ -759,7 +761,7 @@ impl Engine {
         let t = self.transport.as_ref().ok_or_else(|| "鼠标未连接".to_string())?;
         // Restore the *persistent* diversion state if there was one. Temporary
         // diversion belongs to this app and is always released here, so the button
-        // never gets left dead when Logi Mouse exits.
+        // never gets left dead when ButtonWeave exits.
         let persistent = orig_flags & 0x0004 != 0;
         s.set_cid_reporting(t, cid, persistent, Some(orig_mapped))?;
         if let Ok(controls) = s.read_controls(t) {
