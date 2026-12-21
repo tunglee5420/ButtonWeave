@@ -1,3 +1,8 @@
+mod config;
+mod mappings;
+#[cfg(test)]
+mod regression;
+
 use crate::actions::{execute_action, post_horizontal_scroll, validate_action};
 use crate::hidpp::{
     toggle_smart_shift, DeviceMeta, DeviceSession, HidEvent, Hidpp, RawControl,
@@ -46,13 +51,13 @@ fn config_dir() -> PathBuf {
 
 pub fn control_meta(cid: u16) -> (String, String, String) {
     match cid {
-        0x0050 => ("左键".into(), "主按键 · 保留系统功能".into(), "left".into()),
-        0x0051 => ("右键".into(), "上下文菜单 · 保留系统功能".into(), "right".into()),
+        CID_LEFT => ("左键".into(), "主按键 · 保留系统功能".into(), "left".into()),
+        CID_RIGHT => ("右键".into(), "上下文菜单 · 保留系统功能".into(), "right".into()),
         0x0052 => ("中键".into(), "滚轮按压".into(), "middle".into()),
-        0x0053 => ("后退侧键".into(), "拇指滚轮下方 · 靠近掌心".into(), "back".into()),
-        0x0056 => ("前进侧键".into(), "拇指滚轮下方 · 靠近指尖".into(), "forward".into()),
-        0x00c3 => ("手势按钮".into(), "拇指托 · 下方".into(), "gesture".into()),
-        0x00c4 => ("主滚轮阻尼切换键".into(), "主滚轮后方 · 棘轮 / 自由滚动".into(), "modeshift".into()),
+        CID_BACK => ("后退侧键".into(), "拇指滚轮下方 · 靠近掌心".into(), "back".into()),
+        CID_FORWARD => ("前进侧键".into(), "拇指滚轮下方 · 靠近指尖".into(), "forward".into()),
+        CID_GESTURE => ("手势按钮".into(), "拇指托 · 下方".into(), "gesture".into()),
+        CID_SMART_SHIFT => ("主滚轮阻尼切换键".into(), "主滚轮后方 · 棘轮 / 自由滚动".into(), "modeshift".into()),
         CID_THUMB_UP => ("拇指滚轮 · 上滚".into(), "侧面拇指滚轮 · 向上滚动".into(), "thumb_up".into()),
         CID_THUMB_DOWN => ("拇指滚轮 · 下滚".into(), "侧面拇指滚轮 · 向下滚动".into(), "thumb_down".into()),
         0x0054 => ("后退".into(), "内置导航功能".into(), "other".into()),
@@ -154,13 +159,18 @@ struct ButtonActions {
 
 type SharedActions = Arc<RwLock<BTreeMap<u16, Arc<ButtonActions>>>>;
 
+type Mappings = BTreeMap<u16, MappingRecord>;
+
 pub struct Engine {
     transport: Option<Arc<Hidpp>>,
     session: Option<DeviceSession>,
-    raw_controls: Vec<RawControl>,
-    meta: Option<DeviceMeta>,
     device: Option<DeviceView>,
-    mappings: BTreeMap<u16, MappingRecord>,
+    mappings: Mappings,
+    config_error: Option<String>,
+    permissions: PermissionView,
+    // Per-connection restoration data, including unconfirmed writes.
+    originals: BTreeMap<u16, (u16, u16)>,
+    tw_owned: bool,
     applied: HashSet<u16>,
     tw_available: bool,
     tw_diverted: bool,
@@ -176,8 +186,10 @@ pub struct Engine {
     last_error: Option<String>,
     config_path: PathBuf,
     launch_agent_path: PathBuf,
-    last_connect_attempt_ms: u64,
-    last_battery_refresh_ms: u64,
+    last_connect_attempt: Option<Instant>,
+    last_battery_refresh: Option<Instant>,
+    view_dirty: bool,
+    last_login_state: bool,
 }
 
 impl Engine {
@@ -191,29 +203,25 @@ impl Engine {
                 .join("LaunchAgents")
                 .join("com.litao.logimouse.plist")
         };
-        let mut mappings = BTreeMap::new();
-        if let Ok(text) = fs::read_to_string(&config_path) {
-            if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&text) {
-                for (k, mut v) in cfg.mappings {
-                    if let Ok(cid) = u16::from_str_radix(k.trim_start_matches("0x"), 16) {
-                        if is_thumb_cid(cid) || is_reserved(cid) {
-                            v.double_action = None;
-                        }
-                        if v.double_only && v.double_action.is_none() {
-                            continue;
-                        }
-                        mappings.insert(cid, v);
-                    }
-                }
-            }
-        }
+        Self::with_paths(config_path, launch_agent_path, permissions::snapshot())
+    }
+
+    fn with_paths(config_path: PathBuf, launch_agent_path: PathBuf, permissions: PermissionView) -> Self {
+        let (mappings, config_error) = match config::load(&config_path) {
+            Ok(mappings) => (mappings, None),
+            Err(e) => (Mappings::new(), Some(format!(
+                "配置读取失败，已保护原文件，请修复后重启：{e}"
+            ))),
+        };
         let shared_actions = Arc::new(RwLock::new(BTreeMap::new()));
         let (report_tx, report_rx) = mpsc::channel();
         let mut engine = Engine {
             transport: None,
             session: None,
-            raw_controls: Vec::new(),
-            meta: None,
+            originals: BTreeMap::new(),
+            config_error,
+            permissions,
+            tw_owned: false,
             device: None,
             mappings,
             applied: HashSet::new(),
@@ -231,8 +239,10 @@ impl Engine {
             last_error: None,
             config_path,
             launch_agent_path,
-            last_connect_attempt_ms: 0,
-            last_battery_refresh_ms: 0,
+            last_connect_attempt: None,
+            last_battery_refresh: None,
+            view_dirty: true,
+            last_login_state: false,
         };
         let mapping_count = engine.mappings.len();
         engine.log(
@@ -241,10 +251,18 @@ impl Engine {
                 "ButtonWeave 已启动；配置中有 {mapping_count} 个按键映射，等待连接鼠标"
             ),
         );
+        if let Some(error) = engine.config_error.clone() {
+            engine.log("error", error);
+        }
         engine
     }
 
+    pub fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
     fn log(&mut self, level: &str, message: impl Into<String>) {
+        self.view_dirty = true;
         self.logs.push_back(LogEntry {
             time_ms: now_ms(),
             level: level.to_string(),
@@ -255,65 +273,34 @@ impl Engine {
         }
     }
 
-    fn persist(&mut self) -> Result<(), String> {
-        let dir = self.config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        fs::create_dir_all(dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
-        let cfg = PersistedConfig {
-            version: 1,
-            mappings: self
-                .mappings
-                .iter()
-                .map(|(cid, rec)| (format!("{cid:04x}"), rec.clone()))
-                .collect(),
-            launch_at_login: self.launch_agent_path.exists(),
-        };
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化配置失败：{e}"))?;
-        let tmp = self.config_path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(|e| format!("写入配置失败：{e}"))?;
-        fs::rename(&tmp, &self.config_path).map_err(|e| format!("保存配置失败：{e}"))?;
-        Ok(())
+    pub fn needs_view_update(&self) -> bool {
+        self.view_dirty || self.last_login_state != self.launch_agent_path.exists()
     }
 
     pub fn view(&mut self) -> AppStateView {
         self.drain_reports();
-        let permissions = permissions::snapshot();
+        self.view_dirty = false;
+        self.last_login_state = self.launch_agent_path.exists();
+        let permissions = self.permissions.clone();
         let mapping_views: Vec<MappingView> = self
             .mappings
             .iter()
             .map(|(cid, rec)| {
-                let (name, role, slot, active, error) = if is_thumb_cid(*cid) {
-                    let (name, role, slot) = control_meta(*cid);
-                    let active = self.transport.is_some()
-                        && self.tw_available
-                        && self.tw_applied
-                        && self.tw_diverted;
-                    let error = if self.transport.is_none() {
-                        Some("鼠标未连接".to_string())
-                    } else if !self.tw_available {
-                        Some("当前设备未提供拇指滚轮".to_string())
-                    } else if !active {
-                        Some("尚未生效，请重新选择动作".to_string())
-                    } else {
-                        None
-                    };
-                    (name, role, slot, active, error)
+                let (name, role, slot) = control_meta(*cid);
+                let (available, active) = if is_thumb_cid(*cid) {
+                    (self.tw_available, self.tw_applied && self.tw_diverted)
                 } else {
-                    let raw = self.raw_controls.iter().find(|c| c.cid == *cid);
-                    let (name, role, slot) = match raw {
-                        Some(raw) => control_meta(raw.cid),
-                        None => (format!("按键 0x{cid:04X}"), "当前设备未提供".to_string(), "other".into()),
-                    };
-                    let active = self.applied.contains(cid) && raw.is_some_and(|r| r.is_diverted());
-                    let error = if self.transport.is_none() {
-                        Some("鼠标未连接".to_string())
-                    } else if raw.is_none() {
-                        Some("当前设备未提供此按键".to_string())
-                    } else if !active {
-                        Some("尚未生效，请重新选择动作".to_string())
-                    } else {
-                        None
-                    };
-                    (name, role, slot, active, error)
+                    let control = self.device.as_ref().and_then(|d| d.controls.iter().find(|c| c.cid == *cid));
+                    (control.is_some(), self.applied.contains(cid) && control.is_some_and(|c| c.diverted))
+                };
+                let error = if self.transport.is_none() {
+                    Some("鼠标未连接".into())
+                } else if !available {
+                    Some("当前设备未提供此按键或滚轮".into())
+                } else if !active {
+                    Some(self.inactive_reason(*cid))
+                } else {
+                    None
                 };
                 MappingView {
                     cid: *cid,
@@ -338,7 +325,7 @@ impl Engine {
             mappings: mapping_views,
             runtime: self.runtime.lock().map(|r| r.clone()).unwrap_or_default(),
             settings: SettingsView {
-                launch_at_login: self.launch_agent_path.exists(),
+                launch_at_login: self.last_login_state,
                 config_path: self.config_path.to_string_lossy().to_string(),
             },
             thumbwheel: ThumbWheelView {
@@ -352,44 +339,74 @@ impl Engine {
         }
     }
 
+    fn can_post(&self) -> bool {
+        self.permissions.accessibility && self.permissions.post_events
+    }
+
     /// Manual refresh bypasses the connection and battery polling intervals.
     pub fn refresh(&mut self, force: bool) {
         self.drain_reports();
-        let perms = permissions::snapshot();
-        let now = now_ms();
-        if self.transport.is_none() && perms.listen_granted
-            && (force || now.saturating_sub(self.last_connect_attempt_ms) > 1800)
-        {
-            self.connect();
+        let could_post = self.can_post();
+        let permissions = permissions::snapshot();
+        self.view_dirty |= self.permissions != permissions;
+        self.permissions = permissions;
+        let changed = could_post != self.can_post();
+        if !self.permissions.listen_granted {
+            if self.transport.is_some() {
+                self.release_device();
+                self.notice = Some("输入监控权限已撤销".into());
+            }
             return;
         }
-        if self.transport.is_some()
-            && (force || now.saturating_sub(self.last_battery_refresh_ms) > 20_000)
-        {
-            self.last_battery_refresh_ms = now;
-            if let (Some(t), Some(s)) = (&self.transport, &self.session) {
+        if self.transport.is_none() {
+            if force || self.last_connect_attempt.is_none_or(|t| t.elapsed() >= Duration::from_millis(1800)) {
+                self.connect();
+            }
+            return;
+        }
+        self.retry_releases();
+        if force {
+            self.last_error = None;
+            if let Err(error) = self.recheck_controls() {
+                self.last_error = Some(error.clone());
+                self.log("warn", error.clone());
+                self.notice = Some(error);
+            }
+        }
+        if force || changed {
+            self.reconcile_mappings();
+        }
+        if force || self.last_battery_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+            self.refresh_battery(force);
+        }
+    }
+
+    pub fn refresh_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn refresh_battery(&mut self, force: bool) {
+        self.last_battery_refresh = Some(Instant::now());
+        if let (Some(t), Some(s), Some(dev)) = (&self.transport, &self.session, &mut self.device) {
+            if force {
                 let meta = s.read_meta(t);
-                if let Some(dev) = self.device.as_mut() {
-                    dev.battery = battery_from_meta(&meta);
-                    if meta.firmware.is_some() {
-                        dev.firmware = meta.firmware.clone();
-                    }
+                self.view_dirty = true;
+                dev.battery = battery_from_meta(&meta);
+                dev.name = meta.name;
+                if meta.firmware.is_some() {
+                    dev.firmware = meta.firmware;
                 }
-                self.meta = Some(meta);
+            } else {
+                let (percent, status, charging) = s.read_battery(t);
+                let next = BatteryView { percent, status, charging };
+                self.view_dirty |= dev.battery != next;
+                dev.battery = next;
             }
         }
     }
 
-    pub fn connect(&mut self) {
-        if self.transport.is_some() {
-            return;
-        }
-        self.last_connect_attempt_ms = now_ms();
-        let perms = permissions::snapshot();
-        if !perms.listen_granted {
-            self.last_error = Some("尚未授予输入监控权限".to_string());
-            return;
-        }
+    fn connect(&mut self) {
+        self.last_connect_attempt = Some(Instant::now());
         let (transport, event_rx) = match Hidpp::open() {
             Ok(v) => v,
             Err(e) => {
@@ -413,7 +430,7 @@ impl Engine {
             }
         };
         let meta = session.read_meta(&transport);
-        let mut controls = match session.read_controls(&transport) {
+        let controls = match session.read_controls(&transport) {
             Ok(c) => c,
             Err(e) => {
                 transport.shutdown();
@@ -423,152 +440,16 @@ impl Engine {
                 return;
             }
         };
-        // Buttons left temporarily diverted by a previous HID++ client (for example the
-        // official Options+ agent, or an earlier crashed session) stop sending their
-        // native function until some process consumes them. At startup, release such
-        // orphaned temporary diversions for buttons that are not part of our own config.
-        let mut cleaned = 0usize;
-        for raw in &controls {
-            if !self.mappings.is_empty()
-                && raw.is_divertable()
-                && !raw.is_virtual()
-                && !is_reserved(raw.cid)
-                && raw.is_diverted()
-                && raw.mapping_flags & 0x0004 == 0
-                && !self.mappings.contains_key(&raw.cid)
-            {
-                if session
-                    .set_cid_reporting(&transport, raw.cid, false, Some(raw.mapped_to))
-                    .is_ok()
-                {
-                    cleaned += 1;
-                }
-            }
-        }
-        if cleaned > 0 {
-            if let Ok(updated) = session.read_controls(&transport) {
-                controls = updated;
-            }
-        }
-        // THUMB_WHEEL (0x2150): when the user has no thumb-wheel mapping we keep
-        // the axis in native mode so it performs ordinary horizontal scrolling.
-        // Only when at least one direction is assigned do we divert the wheel
-        // into HID++ notifications for our action worker.
         let tw_mode = session.read_thumbwheel_mode(&transport);
-        let tw_available = tw_mode.is_some();
-        let (mut tw_diverted, tw_inverted) = tw_mode.unwrap_or((false, false));
-        let has_tw_mapping =
-            self.mappings.contains_key(&CID_THUMB_UP) || self.mappings.contains_key(&CID_THUMB_DOWN);
-        let mut tw_applied = false;
-        if tw_available {
-            if has_tw_mapping {
-                if tw_diverted {
-                    tw_applied = true;
-                } else {
-                    match session.set_thumbwheel_mode(&transport, true, tw_inverted) {
-                        Ok(()) => {
-                            tw_diverted = true;
-                            tw_applied = true;
-                        }
-                        Err(e) => {
-                            self.log("error", format!("启用拇指滚轮拦截失败：{e}"));
-                            self.notice = Some(e);
-                        }
-                    }
-                }
-            } else if tw_diverted {
-                match session.set_thumbwheel_mode(&transport, false, tw_inverted) {
-                    Ok(()) => {
-                        tw_diverted = false;
-                        self.log("info", "拇指滚轮未设置动作，已保持原生横向滚动");
-                    }
-                    Err(e) => self.log("warn", format!("恢复拇指滚轮原生滚动失败：{e}")),
-                }
-            }
-        }
-        let name = meta.name.clone();
-        let battery_text = if meta.battery_percent.is_some() {
-            format!("电量 {}%（{}）", meta.battery_percent.unwrap_or(0), meta.battery_status)
-        } else {
-            format!("电量未知（{}）", meta.battery_status)
-        };
+        self.tw_available = tw_mode.is_some();
+        (self.tw_diverted, self.tw_inverted) = tw_mode.unwrap_or_default();
+        self.device = Some(build_device_view(
+            &meta, &controls, transport.device_index(), transport.product_id(),
+        ));
         self.transport = Some(transport.clone());
         self.session = Some(session);
-        self.meta = Some(meta);
-        self.device = Some(build_device_view(
-            self.meta.as_ref().unwrap(),
-            &controls,
-            self.transport.as_ref().unwrap().device_index(),
-            self.transport.as_ref().unwrap().product_id(),
-        ));
-        self.applied.clear();
-        self.tw_available = tw_available;
-        self.tw_diverted = tw_diverted;
-        self.tw_inverted = tw_inverted;
-        self.tw_applied = tw_applied;
         self.last_error = None;
         self.notice = None;
-        let mut originals_changed = false;
-        let mapping_cids: Vec<u16> = self.mappings.keys().copied().collect();
-        for cid in mapping_cids {
-            if is_thumb_cid(cid) {
-                continue;
-            }
-            let Some(raw) = controls.iter().find(|c| c.cid == cid).cloned() else {
-                self.log("warn", format!("配置中的按键 0x{cid:04X} 不在当前设备上，已暂时跳过"));
-                continue;
-            };
-            if !(raw.is_divertable() && !raw.is_virtual() && !is_reserved(cid)) {
-                self.log("warn", format!("按键 0x{cid:04X} 在当前设备上不支持拦截，已暂时跳过"));
-                continue;
-            }
-            let rec = self.mappings.get_mut(&cid).unwrap();
-            if rec.original_mapping_flags.is_none() {
-                // The DIVERTED bit is our temporary takeover flag, not a user default.
-                // Keep everything else (including a persistent diversion) for restore.
-                rec.original_mapping_flags = Some(raw.mapping_flags & !0x0001);
-                rec.original_mapped_to = Some(raw.mapped_to);
-                originals_changed = true;
-            }
-            let result = {
-                let s = self.session.as_ref().unwrap();
-                let t = self.transport.as_ref().unwrap();
-                s.set_cid_reporting(t, cid, true, None)
-            };
-            match result {
-                Ok(()) => {
-                    self.applied.insert(cid);
-                }
-                Err(e) => {
-                    self.log("error", format!("重新应用 {} 失败：{e}", control_meta(cid).0));
-                    self.notice = Some(e);
-                }
-            }
-        }
-        // Refresh mapping flags after changing them.
-        if let (Some(s), Some(t)) = (&self.session, &self.transport) {
-            if let Ok(updated) = s.read_controls(t) {
-                controls = updated;
-                self.raw_controls = controls.clone();
-                if let Some(dev) = self.device.as_mut() {
-                    dev.controls = controls.iter().map(build_control_view).collect();
-                }
-            } else {
-                self.raw_controls = controls;
-            }
-            if let Some(dev) = self.device.as_mut() {
-                for raw in &self.raw_controls {
-                    if self.applied.contains(&raw.cid) {
-                        if let Some(cv) = dev.controls.iter_mut().find(|c| c.cid == raw.cid) {
-                            cv.mapping_flags = raw.mapping_flags;
-                            cv.diverted = raw.is_diverted();
-                            cv.mapped_to = raw.mapped_to;
-                        }
-                    }
-                }
-            }
-        }
-        self.sync_shared_actions();
         let tw_idx = self.session.as_ref().and_then(|s| s.index(FEAT_THUMB_WHEEL));
         let smartshift_idx = self.session.as_ref().and_then(|s| s.index(FEAT_SMART_SHIFT));
         if let Some(reprog_idx) = self.session.as_ref().and_then(|s| s.index(FEAT_REPROG_CONTROLS_V4)) {
@@ -576,8 +457,7 @@ impl Engine {
             let runtime = self.runtime.clone();
             let report_tx = self.report_tx.clone();
             let transport_worker = transport.clone();
-            let controls_snapshot: Vec<(u16, String)> = self
-                .raw_controls
+            let controls_snapshot: Vec<(u16, String)> = controls
                 .iter()
                 .map(|c| (c.cid, control_meta(c.cid).0))
                 .collect();
@@ -598,321 +478,23 @@ impl Engine {
                 })
             {
                 Ok(handle) => self.worker = Some(handle),
-                Err(e) => self.log("error", format!("启动按键监听线程失败：{e}")),
+                Err(e) => {
+                    let error = format!("启动按键监听线程失败：{e}");
+                    self.release_device();
+                    self.log("error", error.clone());
+                    self.notice = Some(error);
+                    return;
+                }
             }
         }
-        if originals_changed {
-            if let Err(e) = self.persist() {
-                self.log("warn", e);
-            }
-        }
-        self.last_battery_refresh_ms = now_ms();
-        self.log(
-            "success",
-            format!(
-                "已连接 {name} · {battery_text} · {} 个按键",
-                self.raw_controls.len()
-            ),
-        );
+        // Never divert controls unless the action worker is running.
+        self.reconcile_mappings();
+        self.last_battery_refresh = Some(Instant::now());
+        self.log("success", format!("已连接 {} · {} 个按键", meta.name, controls.len()));
         if self.notice.is_none() && !self.mappings.is_empty() {
-            let active_count = self
-                .mappings
-                .keys()
-                .filter(|cid| {
-                    let cid = **cid;
-                    if is_thumb_cid(cid) {
-                        self.tw_applied && self.tw_diverted
-                    } else {
-                        self.applied.contains(&cid)
-                    }
-                })
-                .count();
-            self.notice = Some(format!("已重新启用 {active_count} 个按键映射"));
+            let active = self.shared_actions.read().map(|a| a.len()).unwrap_or(0);
+            self.notice = Some(format!("已重新启用 {active} 个按键映射"));
         }
-    }
-
-    pub fn set_mapping(&mut self, cid: u16, action: Action, double: bool) -> Result<(), String> {
-        if double && (is_thumb_cid(cid) || is_reserved(cid)) {
-            return Err("这个控制不支持双击映射".to_string());
-        }
-        let action = validate_action(action)?;
-        if self.transport.is_none() {
-            return Err("鼠标未连接，无法应用按键映射".to_string());
-        }
-        if is_thumb_cid(cid) {
-            if !self.tw_available {
-                return Err("当前设备未提供拇指滚轮，无法设置其动作".to_string());
-            }
-            if !self.tw_applied || !self.tw_diverted {
-                let s = self.session.as_ref().ok_or_else(|| "鼠标未连接".to_string())?;
-                let t = self.transport.as_ref().unwrap();
-                s.set_thumbwheel_mode(t, true, self.tw_inverted)?;
-                if let Some((diverted, inverted)) = s.read_thumbwheel_mode(t) {
-                    self.tw_diverted = diverted;
-                    self.tw_inverted = inverted;
-                }
-                if !self.tw_diverted {
-                    return Err("设备没有确认拇指滚轮拦截状态，映射未保存".to_string());
-                }
-                self.tw_applied = true;
-            }
-            self.mappings.insert(
-                cid,
-                MappingRecord {
-                    action: action.clone(),
-                    double_action: None,
-                    double_only: false,
-                    original_mapping_flags: None,
-                    original_mapped_to: None,
-                },
-            );
-            self.sync_shared_actions();
-            if let Err(e) = self.persist() {
-                self.log("warn", format!("保存配置失败：{e}"));
-                return Err(e);
-            }
-            let name = control_meta(cid).0;
-            self.notice = Some(format!("{name} → {}", action.label()));
-            self.log("success", format!("已将{name}映射为：{}", action.label()));
-            return Ok(());
-        }
-        let raw = self
-            .raw_controls
-            .iter()
-            .find(|c| c.cid == cid)
-            .cloned()
-            .ok_or_else(|| "当前设备未提供这个按键".to_string())?;
-        if !raw.is_divertable() || raw.is_virtual() {
-            return Err("固件不允许拦截这个按键".to_string());
-        }
-        if is_reserved(cid) {
-            return Err("左键和右键保留给系统点击与上下文菜单，不能重新映射".to_string());
-        }
-        {
-            let s = self.session.as_ref().unwrap();
-            let t = self.transport.as_ref().unwrap();
-            s.set_cid_reporting(t, cid, true, None)?;
-        }
-        let mut updated_controls = None;
-        if let (Some(s), Some(t)) = (&self.session, &self.transport) {
-            if let Ok(c) = s.read_controls(t) {
-                updated_controls = Some(c);
-            }
-        }
-        if let Some(controls) = updated_controls {
-            self.raw_controls = controls.clone();
-            if let Some(dev) = self.device.as_mut() {
-                dev.controls = controls.iter().map(build_control_view).collect();
-            }
-        } else if let Some(rc) = self.raw_controls.iter_mut().find(|c| c.cid == cid) {
-            rc.mapping_flags |= 0x0001;
-        }
-        let confirmed = self
-            .raw_controls
-            .iter()
-            .find(|c| c.cid == cid)
-            .is_some_and(|c| c.is_diverted());
-        if !confirmed {
-            return Err("设备没有确认拦截状态，映射未保存".to_string());
-        }
-        let rec = self.mappings.entry(cid).or_insert(MappingRecord {
-            action: Action::None,
-            double_action: None,
-            double_only: true,
-            original_mapping_flags: Some(raw.mapping_flags & !0x0001),
-            original_mapped_to: Some(raw.mapped_to),
-        });
-        rec.original_mapping_flags.get_or_insert(raw.mapping_flags & !0x0001);
-        rec.original_mapped_to.get_or_insert(raw.mapped_to);
-        if double {
-            rec.double_action = Some(action.clone());
-        } else {
-            rec.action = action.clone();
-            rec.double_only = false;
-        }
-        self.applied.insert(cid);
-        self.sync_shared_actions();
-        if let Err(e) = self.persist() {
-            self.log("warn", format!("保存配置失败：{e}"));
-            return Err(e);
-        }
-        let name = control_meta(cid).0;
-        let gesture = if double { "双击" } else { "单击" };
-        self.notice = Some(format!("{name} · {gesture} → {}", action.label()));
-        self.log("success", format!("已将{name}的{gesture}映射为：{}", action.label()));
-        Ok(())
-    }
-
-    fn restore_control(&mut self, cid: u16) -> Result<(), String> {
-        let rec = self.mappings.get(&cid).cloned();
-        let raw = self.raw_controls.iter().find(|c| c.cid == cid).cloned();
-        let Some(raw) = raw else {
-            return Ok(());
-        };
-        let orig_flags = rec
-            .as_ref()
-            .and_then(|r| r.original_mapping_flags)
-            .unwrap_or(raw.mapping_flags & !0x0001);
-        let orig_mapped = rec
-            .as_ref()
-            .and_then(|r| r.original_mapped_to)
-            .unwrap_or(raw.mapped_to);
-        let s = self.session.as_ref().ok_or_else(|| "鼠标未连接".to_string())?;
-        let t = self.transport.as_ref().ok_or_else(|| "鼠标未连接".to_string())?;
-        // Restore the *persistent* diversion state if there was one. Temporary
-        // diversion belongs to this app and is always released here, so the button
-        // never gets left dead when ButtonWeave exits.
-        let persistent = orig_flags & 0x0004 != 0;
-        s.set_cid_reporting(t, cid, persistent, Some(orig_mapped))?;
-        if let Ok(controls) = s.read_controls(t) {
-            self.raw_controls = controls.clone();
-            if let Some(dev) = self.device.as_mut() {
-                dev.controls = controls.iter().map(build_control_view).collect();
-            }
-        }
-        Ok(())
-    }
-
-    pub fn clear_mapping(&mut self, cid: u16, double: bool) -> Result<(), String> {
-        if is_thumb_cid(cid) {
-            if double {
-                return Err("拇指滚轮不支持双击映射".to_string());
-            }
-            let other = if cid == CID_THUMB_UP { CID_THUMB_DOWN } else { CID_THUMB_UP };
-            let still_used = self.mappings.contains_key(&other);
-            if !still_used && self.tw_applied && self.transport.is_some() {
-                let s = self.session.as_ref().ok_or_else(|| "鼠标未连接".to_string())?;
-                let t = self.transport.as_ref().unwrap();
-                s.set_thumbwheel_mode(t, false, self.tw_inverted)?;
-                self.tw_diverted = false;
-                self.tw_applied = false;
-            }
-            let removed = self.mappings.remove(&cid).is_some();
-            self.sync_shared_actions();
-            self.persist()?;
-            if removed {
-                let name = control_meta(cid).0;
-                self.notice = Some(if still_used {
-                    format!("{name} 已恢复默认")
-                } else {
-                    "拇指滚轮已恢复原生横向滚动".to_string()
-                });
-                self.log("info", format!("已恢复{name}的默认功能"));
-            }
-            return Ok(());
-        }
-        let Some(rec) = self.mappings.get_mut(&cid) else {
-            return Ok(());
-        };
-        let (configured, keep_other_action) = if double {
-            (rec.double_action.is_some(), !rec.double_only)
-        } else {
-            (!rec.double_only, rec.double_action.is_some())
-        };
-        if !configured {
-            return Ok(());
-        }
-        let name = control_meta(cid).0;
-        if keep_other_action {
-            let gesture = if double {
-                rec.double_action = None;
-                "双击"
-            } else {
-                rec.action = Action::None;
-                rec.double_only = true;
-                "单击"
-            };
-            self.sync_shared_actions();
-            self.persist()?;
-            let message = format!("已清除{name}的{gesture}动作");
-            self.notice = Some(message.clone());
-            self.log("info", message);
-            return Ok(());
-        }
-        if let Ok(mut shared) = self.shared_actions.write() {
-            shared.remove(&cid);
-        }
-        if self.transport.is_some() && self.raw_controls.iter().any(|c| c.cid == cid) {
-            if let Err(e) = self.restore_control(cid) {
-                self.sync_shared_actions();
-                return Err(e);
-            }
-        }
-        self.mappings.remove(&cid);
-        self.applied.remove(&cid);
-        self.sync_shared_actions();
-        self.persist()?;
-        self.notice = Some(format!("{name} 已恢复默认功能"));
-        self.log("info", format!("已恢复{name}的默认功能"));
-        Ok(())
-    }
-
-    pub fn restore_defaults(&mut self) -> Result<(), String> {
-        if let Ok(mut shared) = self.shared_actions.write() {
-            shared.retain(|cid, _| is_thumb_cid(*cid));
-        }
-        let cids: Vec<u16> = self.mappings.keys().copied().collect();
-        let mut errors = Vec::new();
-        let mut restored = 0usize;
-        let mut thumb_cids = Vec::new();
-        for cid in cids {
-            if is_thumb_cid(cid) {
-                thumb_cids.push(cid);
-                continue;
-            }
-            if self.transport.is_some() && self.raw_controls.iter().any(|c| c.cid == cid) {
-                match self.restore_control(cid) {
-                    Ok(()) => {
-                        self.mappings.remove(&cid);
-                        self.applied.remove(&cid);
-                        restored += 1;
-                    }
-                    Err(e) => errors.push(format!("{}：{e}", control_meta(cid).0)),
-                }
-            } else {
-                self.mappings.remove(&cid);
-                self.applied.remove(&cid);
-                restored += 1;
-            }
-        }
-        if !thumb_cids.is_empty() {
-            let mut can_clear = true;
-            if self.tw_applied && self.transport.is_some() {
-                if let (Some(s), Some(t)) = (&self.session, &self.transport) {
-                    match s.set_thumbwheel_mode(t, false, self.tw_inverted) {
-                        Ok(()) => {
-                            self.tw_diverted = false;
-                            self.tw_applied = false;
-                        }
-                        Err(e) => {
-                            can_clear = false;
-                            errors.push(format!("拇指滚轮：{e}"));
-                        }
-                    }
-                } else {
-                    can_clear = false;
-                    errors.push("拇指滚轮：鼠标未连接".to_string());
-                }
-            }
-            if can_clear {
-                for cid in thumb_cids {
-                    self.mappings.remove(&cid);
-                    restored += 1;
-                }
-            }
-        }
-        self.sync_shared_actions();
-        self.persist()?;
-        if errors.is_empty() {
-            self.notice = Some(format!("已恢复全部按键的默认功能（{restored} 个）"));
-            self.log("success", format!("已恢复全部按键的默认功能（{restored} 个）"));
-        } else {
-            let msg = format!("部分按键恢复失败：{}", errors.join("；"));
-            self.log("error", msg.clone());
-            self.notice = Some(msg.clone());
-            return Err(msg);
-        }
-        Ok(())
     }
 
     fn sync_shared_actions(&self) {
@@ -942,11 +524,7 @@ impl Engine {
     }
 
     fn drain_reports(&mut self) {
-        let mut reports = Vec::new();
         while let Ok(r) = self.report_rx.try_recv() {
-            reports.push(r);
-        }
-        for r in reports {
             match r {
                 WorkerReport::Log { level, message } => self.log(level, message),
                 WorkerReport::Disconnected { reason } => {
@@ -954,13 +532,7 @@ impl Engine {
                         if let Some(t) = self.transport.take() {
                             t.shutdown();
                         }
-                        self.session = None;
-                        self.raw_controls.clear();
-                        self.device = None;
-                        self.applied.clear();
-                        self.tw_available = false;
-                        self.tw_diverted = false;
-                        self.tw_applied = false;
+                        self.reset_connection();
                         if let Ok(mut shared) = self.shared_actions.write() {
                             shared.clear();
                         }
@@ -998,7 +570,8 @@ impl Engine {
             self.notice = Some("已关闭登录时启动".to_string());
             self.log("info", "已关闭登录时启动");
         }
-        let _ = self.persist();
+        // The launch agent is authoritative. Toggling it must never rewrite
+        // mappings (especially if the configuration could not be loaded).
         Ok(())
     }
 
@@ -1008,15 +581,9 @@ impl Engine {
         if let Ok(mut shared) = self.shared_actions.write() {
             shared.clear();
         }
-        if self.transport.is_some() {
-            if self.tw_applied {
-                if let (Some(s), Some(t)) = (&self.session, &self.transport) {
-                    let _ = s.set_thumbwheel_mode(t, false, self.tw_inverted);
-                }
-            }
-            let cids: Vec<u16> = self.applied.iter().copied().collect();
-            for cid in cids {
-                let _ = self.restore_control(cid);
+        for cid in self.owned_controls() {
+            if let Err(e) = self.drive_control(cid, false) {
+                self.log("warn", format!("恢复{}失败：{e}", control_meta(cid).0));
             }
         }
         if let Some(t) = self.transport.take() {
@@ -1025,13 +592,20 @@ impl Engine {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        self.reset_connection();
+    }
+
+    fn reset_connection(&mut self) {
+        self.view_dirty = true;
         self.session = None;
-        self.raw_controls.clear();
         self.device = None;
         self.applied.clear();
+        self.originals.clear();
         self.tw_available = false;
         self.tw_diverted = false;
+        self.tw_inverted = false;
         self.tw_applied = false;
+        self.tw_owned = false;
     }
 
     pub fn test_action(&mut self, action: Action) -> Result<String, String> {
@@ -1089,7 +663,8 @@ impl ButtonClick {
 
 #[derive(Default)]
 struct ButtonClicks {
-    pressed: HashSet<u16>,
+    // HID++ reports at most four buttons. Reuse the parsed list directly.
+    pressed: Vec<u16>,
     pending: BTreeMap<u16, PendingClick>,
 }
 
@@ -1124,9 +699,11 @@ impl ButtonClicks {
         now: Instant,
         actions: &BTreeMap<u16, Arc<ButtonActions>>,
     ) -> Vec<ButtonClick> {
-        let current: HashSet<u16> = cids.into_iter().collect();
         let mut ready = Vec::new();
-        for &cid in current.difference(&self.pressed) {
+        for &cid in &cids {
+            if self.pressed.contains(&cid) {
+                continue;
+            }
             let Some(actions) = actions.get(&cid) else {
                 continue;
             };
@@ -1153,7 +730,7 @@ impl ButtonClicks {
                 );
             }
         }
-        self.pressed = current;
+        self.pressed = cids;
         ready
     }
 }
@@ -1193,7 +770,12 @@ fn action_worker(
         }
     };
     loop {
-        match event_rx.recv_timeout(clicks.receive_timeout(Instant::now())) {
+        let event = if clicks.pending.is_empty() {
+            event_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            event_rx.recv_timeout(clicks.receive_timeout(Instant::now()))
+        };
+        match event {
             Ok(HidEvent::Notification { frame, received_at: now }) => {
                 // Classify queued input by arrival time, even when executing a
                 // previous action held the worker past this click's deadline.
@@ -1220,61 +802,42 @@ fn action_worker(
                         // gesture starts (after a pause) or the direction flips;
                         // ignore the rest of the same burst.
                         let paused = last_thumb_event
-                            .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(220));
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(220));
                         let direction_changed = thumb_active != Some(sign);
                         last_thumb_event = Some(now);
                         thumb_active = Some(sign);
-                        let action = shared
-                            .read()
-                            .ok()
-                            .and_then(|m| m.get(&cid).and_then(|a| a.single.clone()));
-                        match action {
+                        let binding = {
+                            let Ok(actions) = shared.read() else { continue };
+                            if !actions.contains_key(&CID_THUMB_UP) && !actions.contains_key(&CID_THUMB_DOWN) {
+                                continue;
+                            }
+                            actions.get(&cid).cloned()
+                        };
+                        let first = paused || direction_changed;
+                        let (lines, label) = match binding.as_ref().and_then(|a| a.single.as_ref()) {
                             Some(Action::ScrollHorizontal { direction, .. }) => {
-                                // A scroll action on a thumb-wheel direction behaves
-                                // like a native axis: every HID++ delta becomes a
-                                // horizontal scroll in the chosen direction, so the
-                                // speed of the wheel controls the scroll distance.
-                                let magnitude = (delta as i32).abs().max(1);
+                                let magnitude = i32::from(delta).abs();
                                 let lines = match direction {
                                     ScrollDirection::Left => magnitude,
                                     ScrollDirection::Right => -magnitude,
                                 };
-                                let _ = post_horizontal_scroll(lines);
-                                if paused || direction_changed {
-                                    let _ = report_tx.send(WorkerReport::Log {
-                                        level: "event",
-                                        message: format!("拇指滚轮 → {}", direction.label()),
-                                    });
-                                    if let Ok(mut rt) = runtime.lock() {
-                                        rt.last_event = Some(format!(
-                                            "拇指滚轮 → {}",
-                                            direction.label()
-                                        ));
-                                        rt.last_event_ms = now_ms();
-                                        rt.last_action = Some(format!("已{}", direction.label()));
-                                        rt.last_error = None;
-                                    }
-                                }
+                                (lines, Some(direction.label()))
                             }
                             Some(action) => {
-                                if paused || direction_changed {
+                                if first {
                                     trigger_action(
-                                        cid,
-                                        &action,
-                                        false,
-                                        &transport,
-                                        smartshift_idx,
-                                        &runtime,
-                                        &report_tx,
-                                        &controls,
+                                        cid, action, false, &transport, smartshift_idx,
+                                        &runtime, &report_tx, &controls,
                                     );
                                 }
+                                continue;
                             }
-                            None => {
-                                // Only the other direction was remapped. Keep native
-                                // horizontal scrolling alive for this unmapped side.
-                                let _ = post_horizontal_scroll(-(delta as i32));
-                            }
+                            // The other direction owns the axis. Emulate the native side.
+                            None => (-i32::from(delta), None),
+                        };
+                        let result = post_horizontal_scroll(lines);
+                        if first || result.is_err() {
+                            report_scroll(result, label, &runtime, &report_tx);
                         }
                     }
                 }
@@ -1289,6 +852,34 @@ fn action_worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+fn report_scroll(
+    result: Result<(), String>,
+    label: Option<&str>,
+    runtime: &Mutex<RuntimeView>,
+    report_tx: &Sender<WorkerReport>,
+) {
+    let Ok(mut rt) = runtime.lock() else { return };
+    let (level, message) = match result {
+        Ok(()) => {
+            let Some(label) = label else { return };
+            rt.last_action = Some(format!("已{label}"));
+            rt.last_error = None;
+            ("event", format!("拇指滚轮 → {label}"))
+        }
+        Err(e) => {
+            if rt.last_error.as_ref() == Some(&e) {
+                return;
+            }
+            rt.last_action = Some(format!("执行失败：{e}"));
+            rt.last_error = Some(e.clone());
+            ("error", format!("拇指滚轮滚动失败：{e}"))
+        }
+    };
+    rt.last_event = Some(message.clone());
+    rt.last_event_ms = now_ms();
+    let _ = report_tx.send(WorkerReport::Log { level, message });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1355,7 +946,7 @@ fn parse_thumbwheel_delta(frame: &[u8], thumb_idx: u8) -> Option<i16> {
     if frame.len() < 6
         || frame[0] != 0x11
         || frame[2] != thumb_idx
-        || (frame[3] & 0xf0) != 0
+        || frame[3] != 0
     {
         return None;
     }
@@ -1364,13 +955,13 @@ fn parse_thumbwheel_delta(frame: &[u8], thumb_idx: u8) -> Option<i16> {
 
 /// A REPROG_CONTROLS_V4 diverted-button notification carries up to four
 /// big-endian control IDs starting at byte 4. A release notification has all
-/// four IDs set to zero. Only feature notifications (low function nibble 0)
+/// four IDs set to zero. Only feature notifications (function 0, software ID 0)
 /// for our Reprog feature index are accepted.
 fn parse_pressed_cids(frame: &[u8], reprog_idx: u8) -> Option<Vec<u16>> {
     if frame.len() < 12
         || frame[0] != 0x11
         || frame[2] != reprog_idx
-        || (frame[3] & 0xf0) != 0
+        || frame[3] != 0
     {
         return None;
     }
@@ -1378,7 +969,7 @@ fn parse_pressed_cids(frame: &[u8], reprog_idx: u8) -> Option<Vec<u16>> {
     for i in 0..4 {
         let off = 4 + i * 2;
         let cid = u16::from_be_bytes([frame[off], frame[off + 1]]);
-        if cid != 0 {
+        if cid != 0 && !cids.contains(&cid) {
             cids.push(cid);
         }
     }

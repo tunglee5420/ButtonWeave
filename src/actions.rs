@@ -24,11 +24,13 @@ extern "C" {
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(source: CGEventSourceRef, mouse_type: u32, point: CGPoint, button: u32) -> CGEventRef;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
-    fn CGEventCreateScrollWheelEvent(
+    fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,
         units: u32,
         wheel_count: u32,
-        ...
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
     ) -> CGEventRef;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
@@ -52,9 +54,58 @@ const LEFT_BUTTON: u32 = 0;
 const MOUSE_EVENT_CLICK_STATE: u32 = 1; // kCGMouseEventClickState
 
 /// Lines scrolled per press when a regular button is mapped to horizontal scroll.
-/// Positive = content moves left (scroll left), negative = scroll right, matching
-/// `CGEventCreateScrollWheelEvent`'s horizontal wheel convention.
+/// Positive scrolls left and negative scrolls right.
 const SCROLL_BUTTON_STEP: i32 = 6;
+
+fn app_name(target: &str) -> Result<&str, String> {
+    let name = target.trim();
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('-')
+        || name.chars().any(char::is_control)
+    {
+        return Err("请输入有效的应用名称，例如“Safari”或“终端”".to_string());
+    }
+    Ok(name)
+}
+
+fn normalized_url(target: &str) -> Result<String, String> {
+    let url = target.trim();
+    let invalid = || "请输入以 https://、http:// 或 mailto: 开头的网址".to_string();
+    if url.len() > 1024 || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (scheme, rest) = url.split_once(':').ok_or_else(invalid)?;
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "https" | "http" => {
+            let authority = rest
+                .strip_prefix("//")
+                .ok_or_else(invalid)?
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+                return Err(invalid());
+            }
+        }
+        "mailto" => {}
+        _ => return Err(invalid()),
+    }
+    Ok(format!("{scheme}:{rest}"))
+}
+
+/// Wait only for Launch Services to accept the request. `open` has no -W flag here.
+pub(crate) fn run_open(args: &[&str]) -> Result<(), String> {
+    let status = Command::new("/usr/bin/open")
+        .args(args)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("open 返回 {status}"));
+    }
+    Ok(())
+}
 
 pub fn validate_action(mut action: Action) -> Result<Action, String> {
     match &mut action {
@@ -83,30 +134,13 @@ pub fn validate_action(mut action: Action) -> Result<Action, String> {
                 .filter(|m| clean.iter().any(|c| c == **m))
                 .map(|m| (*m).to_string())
                 .collect();
-            if keycode == 0x37 || keycode == 0x38 || keycode == 0x3a || keycode == 0x3b {
+            if (54..=63).contains(&keycode) {
                 return Err("组合键必须以普通按键结尾，不能只绑定一个修饰键".to_string());
             }
             *label = keystroke_label(code, modifiers);
         }
-        Action::OpenApp { target, .. } => {
-            let t = target.trim();
-            if t.is_empty() || t.len() > 128 || t.contains('\0') || t.contains('\n') || t.starts_with('-') {
-                return Err("请输入有效的应用名称，例如“Safari”或“终端”".to_string());
-            }
-            *target = t.to_string();
-        }
-        Action::OpenUrl { target, .. } => {
-            let t = target.trim();
-            let allowed = ["https://", "http://", "mailto:"];
-            if t.len() > 1024
-                || t.contains('\0')
-                || t.contains('\n')
-                || !allowed.iter().any(|p| t.to_ascii_lowercase().starts_with(p))
-            {
-                return Err("请输入以 https://、http:// 或 mailto: 开头的网址".to_string());
-            }
-            *target = t.to_string();
-        }
+        Action::OpenApp { target, .. } => *target = app_name(target)?.to_string(),
+        Action::OpenUrl { target, .. } => *target = normalized_url(target)?,
         Action::ToggleSmartShift => {}
         Action::DoubleClick => {}
         Action::ScrollHorizontal { direction, label } => {
@@ -126,21 +160,13 @@ pub fn execute_action(action: &Action) -> Result<String, String> {
             Ok(format!("已发送快捷键 {}", keystroke_label(code, modifiers)))
         }
         Action::OpenApp { target, .. } => {
-            Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(target)
-                .spawn()
-                .map_err(|e| format!("无法启动“{target}”：{e}"))?;
+            let target = app_name(target)?;
+            run_open(&["-a", target]).map_err(|e| format!("无法启动“{target}”：{e}"))?;
             Ok(format!("已打开应用 {target}"))
         }
         Action::OpenUrl { target, .. } => {
-            if !(target.starts_with("https://") || target.starts_with("http://") || target.starts_with("mailto:")) {
-                return Err("网址协议不被允许".to_string());
-            }
-            Command::new("/usr/bin/open")
-                .arg(target)
-                .spawn()
-                .map_err(|e| format!("无法打开网址：{e}"))?;
+            let target = normalized_url(target)?;
+            run_open(&[&target]).map_err(|e| format!("无法打开网址：{e}"))?;
             Ok(format!("已打开 {target}"))
         }
         Action::ToggleSmartShift => {
@@ -283,6 +309,11 @@ fn keystroke_sequence(keycode: u16, modifiers: &[String]) -> Vec<(u16, bool, u64
     events
 }
 
+// The fixed-argument API keeps the axis arguments unambiguous on Apple Silicon.
+fn horizontal_scroll_event(lines: i32) -> CGEventRef {
+    unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), 1, 2, 0, lines, 0) }
+}
+
 /// Post a horizontal line-scroll event. Positive `lines` scrolls left
 /// (content moves right), negative scrolls right.
 pub fn post_horizontal_scroll(lines: i32) -> Result<(), String> {
@@ -292,20 +323,18 @@ pub fn post_horizontal_scroll(lines: i32) -> Result<(), String> {
     if !permissions::accessibility_granted() {
         return Err("需要“辅助功能”权限才能发送横向滚动".to_string());
     }
+    if !permissions::post_events_granted() {
+        return Err(
+            "macOS 尚未允许发送横向滚动事件。请确认辅助功能授权后重启 ButtonWeave。".into(),
+        );
+    }
+    let event = horizontal_scroll_event(lines);
+    if event.is_null() {
+        return Err("无法创建横向滚动事件".to_string());
+    }
     unsafe {
-        let source = CGEventSourceCreate(1);
-        let event = CGEventCreateScrollWheelEvent(source, 1, 2, 0i32, lines);
-        if event.is_null() {
-            if !source.is_null() {
-                CFRelease(source as *const c_void);
-            }
-            return Err("无法创建横向滚动事件".to_string());
-        }
         CGEventPost(0, event);
-        CFRelease(event as *const c_void);
-        if !source.is_null() {
-            CFRelease(source as *const c_void);
-        }
+        CFRelease(event);
     }
     Ok(())
 }
@@ -621,6 +650,54 @@ mod tests {
             label: String::new(),
         })
         .is_err());
+        for code in ["MetaRight", "ShiftRight", "AltRight", "ControlRight", "Fn"] {
+            assert!(validate_action(Action::Keystroke {
+                code: code.into(),
+                modifiers: vec![],
+                label: String::new(),
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn url_validation_preserves_the_case_of_the_target() {
+        for (raw, expected) in [
+            (" HTTPS://Example.org/Case?A=B ", "https://Example.org/Case?A=B"),
+            ("HtTp://example.org", "http://example.org"),
+            ("MAILTO:Alice@example.org", "mailto:Alice@example.org"),
+            ("mailto:", "mailto:"),
+        ] {
+            let action = |s: &str| Action::OpenUrl {
+                target: s.into(),
+                label: String::new(),
+            };
+            assert_eq!(validate_action(action(raw)).unwrap(), action(expected));
+            assert_eq!(normalized_url(raw).unwrap(), expected);
+        }
+        for url in ["https://", "http:///path", "http://a\rb", "file:///tmp", "http://a b"] {
+            assert!(normalized_url(url).is_err());
+        }
+    }
+
+    #[test]
+    fn horizontal_event_only_sets_the_second_axis() {
+        extern "C" {
+            fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        }
+        const DELTA_AXIS_1: u32 = 11;
+        const DELTA_AXIS_2: u32 = 12;
+        for lines in [-SCROLL_BUTTON_STEP, SCROLL_BUTTON_STEP] {
+            let event = horizontal_scroll_event(lines);
+            assert!(!event.is_null());
+            let (vertical, horizontal) = unsafe {
+                let v = CGEventGetIntegerValueField(event, DELTA_AXIS_1);
+                let h = CGEventGetIntegerValueField(event, DELTA_AXIS_2);
+                CFRelease(event);
+                (v, h)
+            };
+            assert_eq!((vertical, horizontal), (0, i64::from(lines)));
+        }
     }
 
     #[test]

@@ -25,24 +25,6 @@ pub const FEAT_HIRES_WHEEL: u16 = 0x2121;
 pub const FEAT_THUMB_WHEEL: u16 = 0x2150;
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
 
-fn error_text(code: u8) -> String {
-    let text = match code {
-        0x01 => "未知错误",
-        0x02 => "无效参数",
-        0x03 => "参数超出范围",
-        0x04 => "功能未实现",
-        0x05 => "设备忙",
-        0x06 => "不支持该功能",
-        0x07 => "请求被拒绝",
-        0x08 => "设备资源不足",
-        0x09 => "设备正在重新连接",
-        0x0a => "资源不足",
-        0x0b => "无效参数长度",
-        _ => "设备返回错误",
-    };
-    format!("HID++ 错误 0x{code:02X}：{text}")
-}
-
 #[derive(Clone, Debug)]
 pub struct RawControl {
     pub index: u8,
@@ -91,7 +73,7 @@ impl DeviceSession {
     pub fn discover(transport: &Hidpp) -> Result<Self, String> {
         let mut features = std::collections::BTreeMap::new();
         features.insert(FEAT_ROOT, 0u8);
-        let reply = transport.request(0x00, 0x00, &[0x00, 0x01])?;
+        let reply = transport.request(FEAT_ROOT as u8, 0x00, &FEAT_FEATURE_SET.to_be_bytes())?;
         let fs_index = *reply
             .first()
             .ok_or_else(|| "设备没有返回功能表索引".to_string())?;
@@ -141,6 +123,23 @@ impl DeviceSession {
         }
     }
 
+    pub fn read_battery(&self, transport: &Hidpp) -> (Option<u8>, String, bool) {
+        read_battery(transport, &self.features)
+    }
+
+    /// A missing or mismatched reply must never be taken as proof of a native mapping.
+    pub fn read_cid_reporting(&self, transport: &Hidpp, cid: u16) -> Result<(u16, u16), String> {
+        let idx = self.index(FEAT_REPROG_CONTROLS_V4)
+            .ok_or_else(|| "鼠标不支持按键重编程".to_string())?;
+        let m = transport.request(idx, 0x20, &cid.to_be_bytes())?;
+        if m.len() < 5 || m[..2] != cid.to_be_bytes() {
+            return Err(format!("按键 0x{cid:04X} 的映射回复无效"));
+        }
+        let flags = u16::from_le_bytes([m[2], m.get(5).copied().unwrap_or(0)]);
+        let target = u16::from_be_bytes([m[3], m[4]]);
+        Ok((flags, if target == 0 { cid } else { target }))
+    }
+
     pub fn read_controls(&self, transport: &Hidpp) -> Result<Vec<RawControl>, String> {
         let idx = self
             .index(FEAT_REPROG_CONTROLS_V4)
@@ -149,7 +148,7 @@ impl DeviceSession {
             .request(idx, 0x00, &[])?
             .first()
             .ok_or_else(|| "无法读取按键数量".to_string())? as usize;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(count.min(64));
         for i in 0..count.min(64) {
             let r = match transport.request(idx, 0x10, &[i as u8]) {
                 Ok(r) if r.len() >= 9 => r,
@@ -161,19 +160,10 @@ impl DeviceSession {
             let pos = r[5];
             let group = r[6];
             let group_mask = r[7];
-            let (mapping_flags, mapped_to) = match transport.request(idx, 0x20, &cid.to_be_bytes()) {
-                Ok(m) if m.len() >= 5 => {
-                    let f2 = if m.len() > 5 { m[5] as u16 } else { 0 };
-                    // Reply layout: cid (2), mapping_flags_1 (1), mapped_to (2), mapping_flags_2 (1).
-                    // Byte 1 is the low byte of cid, not flags.
-                    let mapped = u16::from_be_bytes([m[3], m[4]]);
-                    (
-                        m[2] as u16 | (f2 << 8),
-                        if mapped == 0 { cid } else { mapped },
-                    )
-                }
-                _ => (0, cid),
-            };
+            // Some read-only controls do not implement getCidReporting. The
+            // inventory is best-effort; taking ownership requires a fresh, valid read.
+            let (mapping_flags, mapped_to) = self.read_cid_reporting(transport, cid)
+                .unwrap_or((0, cid));
             out.push(RawControl {
                 index: i as u8,
                 cid,
@@ -185,6 +175,9 @@ impl DeviceSession {
                 mapping_flags,
                 mapped_to,
             });
+        }
+        if out.is_empty() {
+            return Err("无法读取设备按键信息".into());
         }
         Ok(out)
     }
@@ -210,7 +203,7 @@ impl DeviceSession {
             remap_bytes[1],
         ];
         let reply = transport.request(idx, 0x30, &params)?;
-        if reply.len() >= 5 && reply[0..5] != params {
+        if reply.get(..5) != Some(&params[..]) {
             return Err(format!("设备未按预期确认按键 0x{cid:04X} 的设置"));
         }
         Ok(())
@@ -247,18 +240,6 @@ impl DeviceSession {
             return Err("设备没有确认拇指滚轮设置".to_string());
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod model_tests {
-    use super::*;
-
-    #[test]
-    fn supported_mx_models_are_named_by_bluetooth_product_id() {
-        assert_eq!(product_name(0xb023), "MX Master 3");
-        assert_eq!(product_name(0xb034), "MX Master 3S");
-        assert_eq!(product_name(0xb042), "MX Master 4");
     }
 }
 
@@ -429,5 +410,17 @@ fn battery_status_label(status: u8) -> (&'static str, bool) {
         0x05 => ("电池异常", false),
         0x06 => ("温度异常", false),
         _ => ("状态未知", false),
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn supported_mx_models_are_named_by_bluetooth_product_id() {
+        assert_eq!(product_name(0xb023), "MX Master 3");
+        assert_eq!(product_name(0xb034), "MX Master 3S");
+        assert_eq!(product_name(0xb042), "MX Master 4");
     }
 }

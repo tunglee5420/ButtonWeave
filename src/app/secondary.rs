@@ -15,7 +15,7 @@ impl LogiApp {
         let x = rect.left() + 2.0;
         p.line_segment(
             [pos2(x, rect.top() + 9.0), pos2(x + 19.0, rect.top() + 9.0)],
-            Stroke::new(1.0, ACCENT),
+            Stroke::new(1.0_f32, ACCENT),
         );
         p.text(
             pos2(x + 27.0, rect.top() + 9.0),
@@ -50,14 +50,11 @@ impl LogiApp {
                 btn_rect,
                 Button::new(RichText::new(label).font(prop(11.0)).color(TEXT_SOFT))
                     .fill(LINE)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(9)),
             );
-            if btn.clicked() {
-                match action_id {
-                    "refresh" => self.refresh(),
-                    _ => {}
-                }
+            if btn.clicked() && action_id == "refresh" {
+                self.refresh();
             }
         }
     }
@@ -86,7 +83,7 @@ impl LogiApp {
                     orb,
                     CornerRadius::same(17),
                     LINE,
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0_f32, LINE),
                     StrokeKind::Inside,
                 );
                 icon(
@@ -149,7 +146,7 @@ impl LogiApp {
         ui.add_space(14.0);
         self.device_info_card(ui, state, dev);
         ui.add_space(14.0);
-        self.device_controls_card(ui, state);
+        self.device_controls_card(ui, dev, &state.mappings);
     }
 
     fn device_hero_card(&mut self, ui: &mut Ui, dev: &DeviceView) {
@@ -223,7 +220,7 @@ impl LogiApp {
                         orb,
                         CornerRadius::same(10),
                         accent_a(22),
-                        Stroke::new(1.0, accent_a(42)),
+                        Stroke::new(1.0_f32, accent_a(42)),
                         StrokeKind::Inside,
                     );
                     icon(
@@ -325,7 +322,7 @@ impl LogiApp {
                 if i > 0 {
                     p.line_segment(
                         [pos2(row.left(), row.top()), pos2(row.right(), row.top())],
-                        Stroke::new(1.0, LINE),
+                        Stroke::new(1.0_f32, LINE),
                     );
                 }
                 p.text(
@@ -355,7 +352,7 @@ impl LogiApp {
         });
     }
 
-    fn device_controls_card(&mut self, ui: &mut Ui, state: &AppStateView) {
+    fn device_controls_card(&mut self, ui: &mut Ui, dev: &DeviceView, mappings: &[MappingView]) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
@@ -380,12 +377,6 @@ impl LogiApp {
             // Only firmware-exposed REPROG_CONTROLS_V4 entries belong in the raw
             // HID++ control inventory, including the read-only virtual control.
             // The thumb wheel (THUMB_WHEEL 0x2150) is an axis and is not listed.
-            let mut ordered: Vec<ControlView> = state
-                .device
-                .as_ref()
-                .map(|d| d.controls.clone())
-                .unwrap_or_default();
-            ordered.sort_by_key(|c| (slot_order(&c.slot), c.cid));
             let cols = [w * 0.26, w * 0.38, w * 0.66];
             let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
             let p = ui.painter().clone();
@@ -411,12 +402,12 @@ impl LogiApp {
                     MUTED,
                 );
             }
-            for (idx, c) in ordered.iter().enumerate() {
-                let (row, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+            for (idx, c) in dev.controls.iter().enumerate() {
+                let (row, response) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
                 let p = ui.painter().clone();
                 p.line_segment(
                     [pos2(row.left(), row.top()), pos2(row.right(), row.top())],
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0_f32, LINE),
                 );
                 let cy = row.center().y;
                 p.text(
@@ -467,9 +458,13 @@ impl LogiApp {
                     cx += cw + 5.0;
                 }
                 // current state
-                let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
+                let mapping = mappings.iter().find(|m| m.cid == c.cid);
                 let (text, color) = if let Some(m) = mapping {
-                    (truncate_chars(&mapping_label(m), 12), SUCCESS)
+                    if let Some(error) = m.error.as_deref() {
+                        response.on_hover_text(error);
+                    }
+                    let color = if m.active { SUCCESS } else { WARN };
+                    (truncate_chars(&mapping_label(m), 12), color)
                 } else if c.diverted {
                     ("被外部程序接管".to_string(), MUTED)
                 } else if c.manageable {
@@ -532,9 +527,9 @@ impl LogiApp {
             for (title, ic, desc, granted, kind) in &items {
                 let (row, _) = ui.allocate_exact_size(Vec2::new(w, 76.0), Sense::hover());
                 let p = ui.painter().clone();
-                p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0, LINE));
+                p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0_f32, LINE));
                 let orb = Rect::from_center_size(pos2(row.left() + 18.0, row.center().y), Vec2::splat(36.0));
-                p.rect(orb, CornerRadius::same(11), LINE, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                p.rect(orb, CornerRadius::same(11), LINE, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
                 icon(&p, Rect::from_center_size(orb.center(), Vec2::splat(18.0)), *ic, ACCENT, 1.5);
                 let tx = row.left() + 48.0;
                 let desc_w = (w - 48.0 - 176.0 - 12.0).max(180.0);
@@ -560,7 +555,7 @@ impl LogiApp {
                     settings_rect,
                     Button::new(RichText::new("系统设置").font(prop(11.0)).color(TEXT_SOFT))
                         .fill(LINE)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .stroke(Stroke::new(1.0_f32, LINE))
                         .corner_radius(CornerRadius::same(8)),
                 );
                 if settings_btn.clicked() {
@@ -572,7 +567,7 @@ impl LogiApp {
                         grant_rect,
                         Button::new(RichText::new("开启权限").font(prop(11.0)).color(ACCENT))
                             .fill(accent_a(22))
-                            .stroke(Stroke::new(1.0, accent_a(46)))
+                            .stroke(Stroke::new(1.0_f32, accent_a(46)))
                             .corner_radius(8),
                     );
                     if grant_btn.clicked() {
@@ -670,7 +665,7 @@ impl LogiApp {
             let p = ui.painter().clone();
             p.line_segment(
                 [pos2(row.left(), row.top()), pos2(row.right(), row.top())],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0_f32, LINE),
             );
             p.text(
                 pos2(row.left() + 1.0, row.top() + 18.0),
@@ -697,7 +692,7 @@ impl LogiApp {
                 sw_rect,
                 CornerRadius::same(11),
                 if on { SUCCESS } else { LINE },
-                Stroke::new(1.0, if on { accent_a(120) } else { LINE }),
+                Stroke::new(1.0_f32, if on { accent_a(120) } else { LINE }),
                 StrokeKind::Inside,
             );
             let knob_x = if on {
@@ -705,11 +700,7 @@ impl LogiApp {
             } else {
                 sw_rect.left() + 12.0
             };
-            p.circle_filled(
-                pos2(knob_x, sw_rect.center().y),
-                7.5,
-                if on { TEXT } else { TEXT },
-            );
+            p.circle_filled(pos2(knob_x, sw_rect.center().y), 7.5, TEXT);
             if sw_resp.clicked() {
                 toggled = Some(!on);
             }
@@ -724,7 +715,7 @@ impl LogiApp {
                     pos2(row2.left(), row2.top()),
                     pos2(row2.right(), row2.top()),
                 ],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0_f32, LINE),
             );
             p.text(
                 pos2(row2.left() + 1.0, row2.top() + 17.0),
@@ -756,7 +747,7 @@ impl LogiApp {
                 path_rect,
                 CornerRadius::same(9),
                 FIELD,
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0_f32, LINE),
                 StrokeKind::Inside,
             );
             p.text(
@@ -796,7 +787,7 @@ impl LogiApp {
             ui.add_space(36.0);
             let (row, _) = ui.allocate_exact_size(Vec2::new(w, 158.0), Sense::hover());
             let p = ui.painter().clone();
-            p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0, LINE));
+            p.line_segment([pos2(row.left(), row.top()), pos2(row.right(), row.top())], Stroke::new(1.0_f32, LINE));
             p.text(pos2(row.left() + 1.0, row.top() + 19.0), Align2::LEFT_CENTER, "所有按键恢复鼠标默认功能", prop(11.8), TEXT);
             theme::paint_wrapped(&p, pos2(row.left() + 1.0, row.top() + 31.0), "中键、侧键、手势键、主滚轮阻尼动作与横向拇指滚轮都会恢复默认；已保存的映射会被清除，原生横向滚动会重新启用。", prop(11.0), MUTED, w - 8.0);
             let btn_rect = Rect::from_min_size(pos2(row.left() + 1.0, row.bottom() - 32.0), Vec2::new(124.0, 32.0));
@@ -804,7 +795,7 @@ impl LogiApp {
                 btn_rect,
                 Button::new(RichText::new("全部恢复默认").font(prop(11.0)).color(DANGER))
                     .fill(Color32::from_rgba_unmultiplied(255, 117, 107, 18))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 117, 107, 42)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 117, 107, 42)))
                     .corner_radius(CornerRadius::same(8)),
             );
             if btn.clicked() {
@@ -844,7 +835,7 @@ impl LogiApp {
                 copy_rect,
                 Button::new(RichText::new("复制日志").font(prop(11.0)).color(TEXT_SOFT))
                     .fill(LINE)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(7)),
             );
             if copy_resp.clicked() {
@@ -852,7 +843,7 @@ impl LogiApp {
             }
             Frame::new()
                 .fill(FIELD)
-                .stroke(Stroke::new(1.0, LINE))
+                .stroke(Stroke::new(1.0_f32, LINE))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(9, 7))
                 .show(ui, |ui| {
@@ -978,7 +969,7 @@ impl LogiApp {
             .frame(
                 Frame::new()
                     .fill(CARD)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(22))
                     .inner_margin(Margin::ZERO)
                     .shadow(Shadow {
@@ -1018,7 +1009,7 @@ impl LogiApp {
                                         _ => (
                                             "第 3 步 / 共 3 步  ·  辅助功能",
                                             "最后一步：允许发送快捷键",
-                                            "鼠标已经连接，可以开始自定义按键了。要发送 ⌘C、⌘⇧4 等键盘组合，还需要 macOS 的“辅助功能”权限；打开应用或网址不需要它。".to_string(),
+                                            "鼠标已连接。发送快捷键、模拟点击和滚动都需要辅助功能权限。用普通按键打开应用或网址可跳过此步。".to_string(),
                                         ),
                                     };
                                     ui.label(RichText::new(step_label).font(prop(11.0)).color(MUTED));
@@ -1044,7 +1035,7 @@ impl LogiApp {
                                             p.circle_filled(orb.center(), 10.5, ACCENT);
                                             p.text(orb.center(), Align2::CENTER_CENTER, (i + 1).to_string(), bold(9.5), ACCENT_DARK);
                                         } else {
-                                            p.circle(orb.center(), 10.5, LINE, Stroke::new(1.0, LINE));
+                                            p.circle(orb.center(), 10.5, LINE, Stroke::new(1.0_f32, LINE));
                                             p.text(orb.center(), Align2::CENTER_CENTER, (i + 1).to_string(), bold(9.5), MUTED);
                                         }
                                         p.text(pos2(row.left() + 30.0, cy - 7.0), Align2::LEFT_CENTER, *label, prop(11.2), if *done || *active { TEXT } else { MUTED });
@@ -1138,7 +1129,7 @@ impl LogiApp {
             .frame(
                 Frame::new()
                     .fill(CARD)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::symmetric(24, 23))
                     .shadow(Shadow {
@@ -1157,7 +1148,7 @@ impl LogiApp {
                         orb,
                         CornerRadius::same(14),
                         Color32::from_rgba_unmultiplied(255, 117, 107, 22),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 117, 107, 48)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 117, 107, 48)),
                         StrokeKind::Inside,
                     );
                     icon(ui.painter(), Rect::from_center_size(orb.center(), Vec2::splat(21.0)), Icon::Alert, DANGER, 1.5);
@@ -1169,7 +1160,7 @@ impl LogiApp {
                             let ok = ui.add(
                                 Button::new(RichText::new("恢复默认").font(prop(11.0)).color(Color32::WHITE))
                                     .fill(DANGER)
-                                    .stroke(Stroke::new(1.0, LINE))
+                                    .stroke(Stroke::new(1.0_f32, LINE))
                                     .corner_radius(CornerRadius::same(9))
                                     .min_size(Vec2::new(84.0, 32.0)),
                             );
@@ -1179,7 +1170,7 @@ impl LogiApp {
                             let cancel = ui.add(
                                 Button::new(RichText::new("取消").font(prop(11.0)).color(TEXT_SOFT))
                                     .fill(LINE)
-                                    .stroke(Stroke::new(1.0, LINE))
+                                    .stroke(Stroke::new(1.0_f32, LINE))
                                     .corner_radius(CornerRadius::same(9))
                                     .min_size(Vec2::new(64.0, 32.0)),
                             );
@@ -1205,14 +1196,15 @@ impl LogiApp {
         let Some(t) = &self.toast else {
             return;
         };
+        ctx.request_repaint_after(t.until.saturating_duration_since(Instant::now()));
         let (fill, stroke, text_color) = match t.kind {
-            "success" => (CARD, Stroke::new(1.0, accent_a(78)), SUCCESS),
+            "success" => (CARD, Stroke::new(1.0_f32, accent_a(78)), SUCCESS),
             "error" => (
                 CARD,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 117, 107, 92)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 117, 107, 92)),
                 DANGER,
             ),
-            _ => (CARD, Stroke::new(1.0, LINE), TEXT),
+            _ => (CARD, Stroke::new(1.0_f32, LINE), TEXT),
         };
         egui::Area::new(Id::new("toast_area"))
             .order(egui::Order::Foreground)

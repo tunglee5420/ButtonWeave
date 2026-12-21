@@ -7,13 +7,14 @@
 //! match keeps the system's pointer pipeline alive (verified on the real device)
 //! while still delivering HID++ input reports and accepting output reports.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CString};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use crate::hidpp::SUPPORTED_PRODUCT_IDS;
@@ -24,6 +25,7 @@ type CFArrayRef = *const c_void;
 type CFNumberRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFRunLoopRef = *mut c_void;
+type CFRunLoopSourceRef = *mut c_void;
 type IOHIDManagerRef = *mut c_void;
 type IOHIDDeviceRef = *mut c_void;
 type IOReturn = i32;
@@ -36,6 +38,21 @@ const K_IOHID_REPORT_TYPE_OUTPUT: IOHIDReportType = 1;
 const K_CF_NUMBER_SINT32: i32 = 3;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_IOHID_OPTIONS_NONE: IOOptionBits = 0;
+
+#[repr(C)]
+#[derive(Default)]
+struct CFRunLoopSourceContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
+    equal: Option<extern "C" fn(*const c_void, *const c_void) -> u8>,
+    hash: Option<extern "C" fn(*const c_void) -> usize>,
+    schedule: Option<extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+    cancel: Option<extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+    perform: Option<extern "C" fn(*mut c_void)>,
+}
 
 type IOHIDReportCallback = extern "C" fn(
     context: *mut c_void,
@@ -92,6 +109,7 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithCString(
         allocator: CFAllocatorRef,
@@ -119,6 +137,15 @@ extern "C" {
         callbacks: *const c_void,
     ) -> CFArrayRef;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopSourceCreate(
+        allocator: CFAllocatorRef,
+        order: CFIndex,
+        context: *mut CFRunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
+    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRunLoopRunInMode(
         mode: CFStringRef,
         seconds: CFTimeInterval,
@@ -129,6 +156,58 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: u8;
     static kCFTypeArrayCallBacks: u8;
 }
+
+// The source keeps a signal pending even if a command arrives between checking
+// the channel and entering CFRunLoopRunInMode. A wakeup alone can be lost.
+struct CommandWake {
+    run_loop: CFRunLoopRef,
+    source: CFRunLoopSourceRef,
+}
+
+// SAFETY: Both references are retained for the lifetime of this handle.
+// Only the thread-safe signal/wakeup operations are shared across threads.
+unsafe impl Send for CommandWake {}
+unsafe impl Sync for CommandWake {}
+
+impl CommandWake {
+    fn install() -> Option<Arc<Self>> {
+        // Returning from this callback makes the loop check the command queue.
+        extern "C" fn perform(_: *mut c_void) {}
+        let mut context = CFRunLoopSourceContext {
+            perform: Some(perform),
+            ..Default::default()
+        };
+        unsafe {
+            let source = CFRunLoopSourceCreate(std::ptr::null(), 0, &mut context);
+            if source.is_null() {
+                return None;
+            }
+            let run_loop = CFRunLoopGetCurrent();
+            CFRetain(run_loop);
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+            Some(Arc::new(Self { run_loop, source }))
+        }
+    }
+
+    fn signal(&self) {
+        unsafe {
+            CFRunLoopSourceSignal(self.source);
+            CFRunLoopWakeUp(self.run_loop);
+        }
+    }
+}
+
+impl Drop for CommandWake {
+    fn drop(&mut self) {
+        unsafe {
+            CFRunLoopSourceInvalidate(self.source);
+            CFRelease(self.source);
+            CFRelease(self.run_loop);
+        }
+    }
+}
+
+type IoReady = Result<(u8, u16, Option<Arc<CommandWake>>), String>;
 
 #[derive(Debug, Clone)]
 pub enum HidEvent {
@@ -146,13 +225,14 @@ enum IoCommand {
 }
 
 struct Pending {
-    header: [u8; 2],
+    header: [u8; 3],
     reply: SyncSender<Result<Vec<u8>, String>>,
     deadline: Instant,
 }
 
 struct IoContext {
     device: Option<IOHIDDeviceRef>,
+    device_index: Option<u8>,
     product_id: Option<u16>,
     pending: VecDeque<Pending>,
     event_tx: Sender<HidEvent>,
@@ -160,36 +240,57 @@ struct IoContext {
 }
 
 impl IoContext {
-    fn handle_frame(&mut self, frame: Vec<u8>) {
-        if frame.len() < 4 || (frame[0] != 0x10 && frame[0] != 0x11) {
+    fn handle_report(&mut self, sender: IOHIDDeviceRef, report_id: u32, raw: &[u8]) {
+        // The manager forwards reports from every matched device, even when
+        // several mice share both the product ID and the BLE index (0xff).
+        if self.device != Some(sender) {
             return;
         }
-        if frame[2] == 0xff && frame.len() >= 6 {
-            if let Some(pos) = self
-                .pending
-                .iter()
-                .position(|p| p.header == [frame[3], frame[4]])
-            {
-                if let Some(p) = self.pending.remove(pos) {
-                    let _ = p.reply.send(Err(error_text(frame[5])));
-                }
-                return;
+        let Some(frame) = normalize_frame(report_id, raw) else {
+            return;
+        };
+        let received_at = Instant::now();
+        let error = frame[2] == 0xff;
+        if !error && frame[3] & 0x0f == 0 {
+            if self.device_index == Some(frame[1]) {
+                let _ = self.event_tx.send(HidEvent::Notification {
+                    frame: frame.into_owned(),
+                    received_at,
+                });
             }
+            return;
         }
-        if let Some(pos) = self
-            .pending
-            .iter()
-            .position(|p| p.header == [frame[2], frame[3]])
-        {
+        // A nonzero software ID denotes a reply, including late replies and
+        // other clients' traffic. Neither can represent a button or wheel event.
+        let header = if error {
+            [frame[1], frame[3], frame[4]]
+        } else {
+            [frame[1], frame[2], frame[3]]
+        };
+        if let Some(pos) = self.pending.iter().position(|p| p.header == header) {
             if let Some(p) = self.pending.remove(pos) {
-                let _ = p.reply.send(Ok(frame[4..].to_vec()));
+                let result = if received_at >= p.deadline {
+                    Err("设备响应超时".to_string())
+                } else if error {
+                    Err(error_text(frame[5]))
+                } else {
+                    Ok(frame[4..].to_vec())
+                };
+                let _ = p.reply.send(result);
             }
-            return;
         }
-        let _ = self.event_tx.send(HidEvent::Notification {
-            frame,
-            received_at: Instant::now(),
+    }
+
+    fn expire_pending(&mut self, now: Instant, mut next: Instant) -> Instant {
+        self.pending.retain(|p| {
+            if p.deadline <= now {
+                let _ = p.reply.send(Err("设备响应超时".to_string()));
+                return false;
+            }
+            next = next.min(p.deadline);
+            true
         });
+        next
     }
 
     fn fail_pending(&mut self, message: &str) {
@@ -210,27 +311,36 @@ fn build_frame(dev_idx: u8, feature: u8, function: u8, swid: u8, params: &[u8]) 
     frame
 }
 
-fn normalize_frame(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() >= 4 && (raw[0] == 0x10 || raw[0] == 0x11) {
-        Some(raw.to_vec())
-    } else if raw.len() >= 3 && raw[0] == 0xff && raw[1] == 0x00 {
-        // Some BLE stacks return the report without its report ID.
-        let mut frame = Vec::with_capacity(raw.len() + 1);
-        frame.push(0x11);
-        frame.extend_from_slice(raw);
-        Some(frame)
-    } else {
-        None
+fn normalize_frame(report_id: u32, raw: &[u8]) -> Option<Cow<'_, [u8]>> {
+    // HID++ short and long reports have fixed lengths. A BLE stack may
+    // supply the ID separately, leaving the device index as the first byte.
+    let (id, len) = match raw.len() {
+        6 | 7 => (0x10, 7),
+        19 | 20 => (0x11, 20),
+        _ => return None,
+    };
+    if report_id != 0 && report_id != u32::from(id) {
+        return None;
     }
+    if raw.len() == len {
+        return (raw[0] == id).then_some(Cow::Borrowed(raw));
+    }
+    if report_id == 0 && raw[0] != 0xff {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(len);
+    frame.push(id);
+    frame.extend_from_slice(raw);
+    Some(Cow::Owned(frame))
 }
 
 extern "C" fn device_matched_cb(
     context: *mut c_void,
-    _result: IOReturn,
+    result: IOReturn,
     _sender: *mut c_void,
     device: IOHIDDeviceRef,
 ) {
-    if context.is_null() || device.is_null() {
+    if context.is_null() || device.is_null() || result != 0 {
         return;
     }
     let cell = unsafe { &*(context as *const RefCell<IoContext>) };
@@ -266,28 +376,31 @@ extern "C" fn device_removed_cb(
 
 extern "C" fn input_report_cb(
     context: *mut c_void,
-    _result: IOReturn,
-    _sender: *mut c_void,
-    _report_type: IOHIDReportType,
-    _report_id: u32,
+    result: IOReturn,
+    sender: *mut c_void,
+    report_type: IOHIDReportType,
+    report_id: u32,
     report: *const u8,
     report_length: CFIndex,
 ) {
-    if context.is_null() || report.is_null() || report_length <= 0 {
+    if result != 0
+        || report_type != 0
+        || context.is_null()
+        || report.is_null()
+        || report_length <= 0
+    {
         return;
     }
     let raw = unsafe { std::slice::from_raw_parts(report, report_length as usize) };
-    let Some(frame) = normalize_frame(raw) else {
-        return;
-    };
     let cell = unsafe { &*(context as *const RefCell<IoContext>) };
     if let Ok(mut ctx) = cell.try_borrow_mut() {
-        ctx.handle_frame(frame);
+        ctx.handle_report(sender, report_id, raw);
     }
 }
 
 pub struct Hidpp {
     cmd_tx: Sender<IoCommand>,
+    wake: Option<Arc<CommandWake>>,
     device_index: u8,
     product_id: u16,
     next_swid: AtomicU8,
@@ -295,24 +408,46 @@ pub struct Hidpp {
 }
 
 impl Hidpp {
+    #[cfg(test)]
+    pub(crate) fn mock(
+        mut respond: impl FnMut(u8, u8, &[u8]) -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let join = thread::spawn(move || {
+            while let Ok(IoCommand::Request { frame, reply, .. }) = cmd_rx.recv() {
+                let _ = reply.send(respond(frame[2], frame[3] & 0xf0, &frame[4..]));
+            }
+        });
+        Self {
+            cmd_tx,
+            wake: None,
+            device_index: 0xff,
+            product_id: SUPPORTED_PRODUCT_IDS[0],
+            next_swid: AtomicU8::new(8),
+            thread: Mutex::new(Some(join)),
+        }
+    }
+
     /// Create an IOHIDManager-based transport for a supported MX Master and return the
     /// notification channel. The manager is bound to VendorID/ProductID only, so
     /// macOS keeps routing standard mouse reports to the system cursor.
     pub fn open() -> Result<(Hidpp, Receiver<HidEvent>), String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<IoCommand>();
         let (event_tx, event_rx) = mpsc::channel::<HidEvent>();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u8, u16), String>>(1);
+        // Hand off the wake handle before the IO thread can go idle.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<IoReady>(0);
         let join = thread::Builder::new()
             .name("hidpp-io".to_string())
             .spawn(move || io_thread(cmd_rx, event_tx, ready_tx))
             .map_err(|e| format!("启动 HID 线程失败：{e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_millis(4000)) {
-            Ok(Ok((device_index, product_id))) => {
+            Ok(Ok((device_index, product_id, wake))) => {
                 eprintln!("[hidpp] connected on device index 0x{device_index:02x} (IOHIDManager)");
                 Ok((
                     Hidpp {
                         cmd_tx,
+                        wake,
                         device_index,
                         product_id,
                         next_swid: AtomicU8::new(8),
@@ -326,7 +461,7 @@ impl Hidpp {
                 Err(e)
             }
             Err(_) => {
-                let _ = cmd_tx.send(IoCommand::Stop);
+                drop(ready_rx);
                 let _ = join.join();
                 Err("连接 HID++ 超时。请确认鼠标已唤醒并已授予“输入监控”权限。".to_string())
             }
@@ -344,6 +479,16 @@ impl Hidpp {
     fn next_sw_id(&self) -> u8 {
         let n = self.next_swid.fetch_add(1, Ordering::Relaxed) & 0x07;
         0x08 | n
+    }
+
+    fn send_command(&self, command: IoCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(command)
+            .map_err(|_| "HID 通信线程已停止".to_string())?;
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+        Ok(())
     }
 
     pub fn request(&self, feature_index: u8, function: u8, params: &[u8]) -> Result<Vec<u8>, String> {
@@ -365,13 +510,11 @@ impl Hidpp {
             params,
         );
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(IoCommand::Request {
-                frame,
-                reply: reply_tx,
-                timeout,
-            })
-            .map_err(|_| "HID 通信线程已停止".to_string())?;
+        self.send_command(IoCommand::Request {
+            frame,
+            reply: reply_tx,
+            timeout,
+        })?;
         match reply_rx.recv_timeout(timeout + Duration::from_millis(600)) {
             Ok(Ok(data)) => Ok(data),
             Ok(Err(e)) => Err(e),
@@ -383,7 +526,7 @@ impl Hidpp {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(IoCommand::Stop);
+        let _ = self.send_command(IoCommand::Stop);
         if let Ok(mut guard) = self.thread.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
@@ -394,12 +537,12 @@ impl Hidpp {
 
 impl Drop for Hidpp {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(IoCommand::Stop);
+        let _ = self.send_command(IoCommand::Stop);
     }
 }
 
 fn make_matching_dict(pid: u16) -> CFDictionaryRef {
-    let vid = 0x046du16 as i32;
+    let vid = i32::from(crate::hidpp::LOGI_VID);
     let pid = pid as i32;
     let vid_key = CString::new("VendorID").unwrap();
     let pid_key = CString::new("ProductID").unwrap();
@@ -428,8 +571,8 @@ fn make_matching_dict(pid: u16) -> CFDictionaryRef {
         let values = [n1, n2];
         let dict = CFDictionaryCreate(
             std::ptr::null(),
-            keys.as_ptr() as *const *const c_void,
-            values.as_ptr() as *const *const c_void,
+            keys.as_ptr(),
+            values.as_ptr(),
             2,
             &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
             &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
@@ -453,7 +596,7 @@ fn make_matching_array() -> CFArrayRef {
     let array = unsafe {
         CFArrayCreate(
             std::ptr::null(),
-            dicts.as_ptr() as *const *const c_void,
+            dicts.as_ptr(),
             dicts.len() as CFIndex,
             &kCFTypeArrayCallBacks as *const u8 as *const c_void,
         )
@@ -504,31 +647,16 @@ fn send_frame(
         return Err(msg);
     }
     c.pending.push_back(Pending {
-        header: [frame[2], frame[3]],
+        header: [frame[1], frame[2], frame[3]],
         reply,
         deadline: Instant::now() + timeout,
     });
     Ok(())
 }
 
-fn expire_pending(ctx: &Rc<RefCell<IoContext>>) {
-    let mut c = ctx.borrow_mut();
-    let now = Instant::now();
-    let mut expired = Vec::new();
-    let mut i = 0;
-    while i < c.pending.len() {
-        if c.pending[i].deadline <= now {
-            if let Some(p) = c.pending.remove(i) {
-                expired.push(p.reply);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    drop(c);
-    for reply in expired {
-        let _ = reply.send(Err("设备响应超时".to_string()));
-    }
+fn wait_for_io(deadline: Instant) {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait.as_secs_f64(), 1) };
 }
 
 fn probe_request(
@@ -550,13 +678,12 @@ fn probe_request(
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => return Err("设备响应通道已关闭".to_string()),
         }
-        if Instant::now() >= deadline {
-            expire_pending(ctx);
+        let now = Instant::now();
+        if now >= deadline {
+            ctx.borrow_mut().expire_pending(now, deadline);
             return Err("设备响应超时".to_string());
         }
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.008, 0);
-        }
+        wait_for_io(deadline);
         if ctx.borrow().device.is_none() {
             return Err("鼠标连接已断开".to_string());
         }
@@ -566,7 +693,7 @@ fn probe_request(
 fn io_thread(
     cmd_rx: Receiver<IoCommand>,
     event_tx: Sender<HidEvent>,
-    ready_tx: SyncSender<Result<(u8, u16), String>>,
+    ready_tx: SyncSender<IoReady>,
 ) {
     let manager = unsafe { IOHIDManagerCreate(std::ptr::null(), K_IOHID_OPTIONS_NONE) };
     if manager.is_null() {
@@ -588,6 +715,7 @@ fn io_thread(
 
     let ctx = Rc::new(RefCell::new(IoContext {
         device: None,
+        device_index: None,
         product_id: None,
         pending: VecDeque::new(),
         event_tx,
@@ -615,14 +743,12 @@ fn io_thread(
 
     // Wait for the IOHIDManager to match the BLE mouse. Matching by VID/PID keeps
     // the standard pointer reports flowing to macOS.
-    let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_millis(1400) {
+    let match_deadline = Instant::now() + Duration::from_millis(1400);
+    while Instant::now() < match_deadline {
         if ctx.borrow().device.is_some() || ctx.borrow().removed {
             break;
         }
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
-        }
+        wait_for_io(match_deadline);
     }
     if ctx.borrow().device.is_none() || ctx.borrow().removed {
         cleanup_manager(manager, ctx_ptr, true);
@@ -661,12 +787,24 @@ fn io_thread(
         return;
     };
 
+    ctx.borrow_mut().device_index = Some(device_index);
     let product_id = ctx.borrow().product_id.unwrap_or(0);
-    if ready_tx.send(Ok((device_index, product_id))).is_err() {
+    let wake = CommandWake::install();
+    if ready_tx
+        .send(Ok((device_index, product_id, wake.clone())))
+        .is_err()
+    {
         cleanup_manager(manager, ctx_ptr, true);
         return;
     }
 
+    // HID input and commands both wake the loop immediately. Fall back to
+    // polling only if CoreFoundation could not allocate the command source.
+    let max_wait = if wake.is_some() {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(8)
+    };
     let mut stop = false;
     while !stop {
         loop {
@@ -692,10 +830,9 @@ fn io_thread(
         if stop {
             break;
         }
-        expire_pending(&ctx);
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.008, 0);
-        }
+        let now = Instant::now();
+        let next = ctx.borrow_mut().expire_pending(now, now + max_wait);
+        wait_for_io(next);
         if ctx.borrow().removed {
             break;
         }
@@ -737,4 +874,132 @@ fn error_text(code: u8) -> String {
         _ => "设备返回错误",
     };
     format!("HID++ 错误 0x{code:02X}：{text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(device: IOHIDDeviceRef) -> (IoContext, Receiver<HidEvent>) {
+        let (event_tx, events) = mpsc::channel();
+        let ctx = IoContext {
+            device: Some(device),
+            device_index: Some(0xff),
+            product_id: None,
+            pending: VecDeque::new(),
+            event_tx,
+            removed: false,
+        };
+        (ctx, events)
+    }
+
+    #[test]
+    fn restores_missing_ids_without_mistaking_pointer_reports_for_hidpp() {
+        let long = build_frame(0xff, 9, 0x10, 8, &[1, 2]);
+        let short = vec![0x10, 0xff, 0xff, 9, 8, 2, 0];
+        for frame in [long, short] {
+            for id in [0, u32::from(frame[0])] {
+                assert_eq!(&*normalize_frame(id, &frame).unwrap(), frame);
+                assert_eq!(&*normalize_frame(id, &frame[1..]).unwrap(), frame);
+            }
+            assert!(normalize_frame(2, &frame).is_none());
+            assert!(normalize_frame(2, &frame[1..]).is_none());
+        }
+        assert!(normalize_frame(0x11, &[0xff, 9, 0]).is_none());
+        assert!(normalize_frame(0, &[0; 19]).is_none());
+    }
+
+    #[test]
+    fn ignores_input_and_replies_from_another_mouse_or_index() {
+        let mut devices = [0u8; 2];
+        let selected = std::ptr::addr_of_mut!(devices[0]).cast();
+        let other = std::ptr::addr_of_mut!(devices[1]).cast();
+        let (mut ctx, events) = context(selected);
+        let (reply, rx) = mpsc::sync_channel(1);
+        ctx.pending.push_back(Pending {
+            header: [0xff, 9, 8],
+            reply,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        for (device, index) in [(other, 0xff), (selected, 1)] {
+            ctx.handle_report(device, 0x11, &build_frame(index, 9, 0, 0, &[0, 0x53]));
+            ctx.handle_report(device, 0x11, &build_frame(index, 9, 0, 8, &[1]));
+        }
+        assert!(events.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        ctx.handle_report(selected, 0x11, &build_frame(0xff, 9, 0, 8, &[2]));
+        assert_eq!(rx.try_recv().unwrap().unwrap()[0], 2);
+        let notification = build_frame(0xff, 9, 0, 0, &[0, 0x53]);
+        ctx.handle_report(selected, 0x11, &notification[1..]);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(HidEvent::Notification { frame, .. }) if frame == notification
+        ));
+    }
+
+    #[test]
+    fn errors_and_late_or_unmatched_replies_never_become_notifications() {
+        let mut token = 0u8;
+        let device = std::ptr::addr_of_mut!(token).cast();
+        let (mut ctx, events) = context(device);
+        let (reply, rx) = mpsc::sync_channel(1);
+        ctx.pending.push_back(Pending {
+            header: [0xff, 9, 8],
+            reply,
+            deadline: Instant::now(),
+        });
+        let frame = build_frame(0xff, 9, 0, 8, &[0, 3]);
+        ctx.handle_report(device, 0x11, &frame);
+        assert!(rx.try_recv().unwrap().is_err());
+        for swid in 1..=15 {
+            ctx.handle_report(device, 0x11, &build_frame(0xff, 9, 0, swid, &[0, 3]));
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        ctx.pending.push_back(Pending {
+            header: [0xff, 0, 8],
+            reply,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let error = [0x10, 0xff, 0xff, 0, 8, 2, 0];
+        ctx.handle_report(device, 0x10, &error);
+        assert_eq!(rx.try_recv().unwrap(), Err(error_text(2)));
+        ctx.handle_report(device, 0x10, &error);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_expired_requests_fail_and_next_request_sets_the_wait_limit() {
+        let mut token = 0u8;
+        let (mut ctx, _events) = context(std::ptr::addr_of_mut!(token).cast());
+        let now = Instant::now();
+        let limit = now + Duration::from_secs(60);
+        let soon = now + Duration::from_millis(30);
+        let (reply, active) = mpsc::sync_channel(1);
+        ctx.pending.push_back(Pending {
+            header: [0xff, 9, 8],
+            reply,
+            deadline: soon,
+        });
+        let (reply, expired) = mpsc::sync_channel(1);
+        ctx.pending.push_back(Pending {
+            header: [0xff, 9, 9],
+            reply,
+            deadline: now,
+        });
+        assert_eq!(ctx.expire_pending(now, limit), soon);
+        assert!(expired.try_recv().unwrap().is_err());
+        assert!(active.try_recv().is_err());
+        assert_eq!(ctx.expire_pending(soon, limit), limit);
+        assert!(active.try_recv().unwrap().is_err());
+        assert!(ctx.pending.is_empty());
+    }
+
+    #[test]
+    fn command_signal_survives_the_gap_before_run_loop_wait() {
+        let wake = CommandWake::install().unwrap();
+        let sender = wake.clone();
+        thread::spawn(move || sender.signal()).join().unwrap();
+        let result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 1) };
+        assert_eq!(result, 4); // kCFRunLoopRunHandledSource
+    }
 }

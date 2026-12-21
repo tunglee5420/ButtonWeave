@@ -26,14 +26,15 @@ impl Workspace {
 }
 
 impl LogiApp {
-    pub(super) fn workspace(&mut self, ui: &mut Ui, state: &AppStateView) {
+    pub(super) fn workspace(&mut self, ui: &mut Ui, snapshot: &UiSnapshot) {
+        let state = &snapshot.state;
         let mut body = ui.max_rect();
         let mut nav = body;
         nav.max.y = nav.top() + NAV_HEIGHT;
         body.min.y = nav.bottom();
         self.navigation(ui, nav, state);
         match self.page {
-            Page::Buttons => self.buttons(ui, state, Workspace::new(body)),
+            Page::Buttons => self.buttons(ui, snapshot, Workspace::new(body)),
             Page::Device | Page::Settings => {
                 let mut page = body.shrink2(Vec2::new(34.0, 0.0));
                 page.set_width(page.width().min(1200.0));
@@ -60,7 +61,11 @@ impl LogiApp {
     fn navigation(&mut self, ui: &mut Ui, nav: Rect, state: &AppStateView) {
         let p = ui.painter().clone();
         p.rect_filled(nav, 0, CARD);
-        p.hline(nav.x_range(), nav.bottom() - 0.5, Stroke::new(1.0, LINE));
+        p.hline(
+            nav.x_range(),
+            nav.bottom() - 0.5,
+            Stroke::new(1.0_f32, LINE),
+        );
         let cy = nav.center().y;
         let inset = ((nav.width() - 1340.0) / 2.0).max(30.0);
         let logo = Rect::from_center_size(pos2(nav.left() + inset + 16.0, cy), Vec2::splat(32.0));
@@ -165,7 +170,7 @@ impl LogiApp {
                 TEXT_SOFT,
             );
             let cell = Rect::from_center_size(pos2(text.left() - 22.0, cy), Vec2::new(22.0, 12.0));
-            p.rect_stroke(cell, 3, Stroke::new(1.2, MUTED), StrokeKind::Inside);
+            p.rect_stroke(cell, 3, Stroke::new(1.2_f32, MUTED), StrokeKind::Inside);
             p.rect_filled(
                 Rect::from_center_size(pos2(cell.right() + 1.7, cy), Vec2::new(1.6, 4.0)),
                 1,
@@ -185,7 +190,11 @@ impl LogiApp {
             ui.interact(battery, ui.id().with("battery"), Sense::hover())
                 .on_hover_text(&b.status);
             right = battery.left() - 15.0;
-            p.vline(right, cy - 8.0..=cy + 8.0, Stroke::new(1.0, LINE_STRONG));
+            p.vline(
+                right,
+                cy - 8.0..=cy + 8.0,
+                Stroke::new(1.0_f32, LINE_STRONG),
+            );
             right -= 15.0;
         }
         let (status, dot) = if state.connected {
@@ -207,7 +216,9 @@ impl LogiApp {
         p.circle_filled(pos2(label.left() - 10.0, cy), 3.5, dot);
     }
 
-    fn buttons(&mut self, ui: &mut Ui, state: &AppStateView, layout: Workspace) {
+    fn buttons(&mut self, ui: &mut Ui, snapshot: &UiSnapshot, layout: Workspace) {
+        let state = &snapshot.state;
+        let controls = &snapshot.controls;
         let device = layout.device;
         let cx = device.center().x;
         let p = ui.painter().clone();
@@ -216,7 +227,6 @@ impl LogiApp {
             .as_ref()
             .map(|d| d.name.as_str())
             .unwrap_or("MX Master 3 / 3S / 4");
-        let controls = ordered_controls(state);
         let online = !controls.is_empty() && state.connected;
         let title_y = device.top() + 32.0;
         p.text(
@@ -251,17 +261,17 @@ impl LogiApp {
         let mut hovered = None;
         if online {
             self.label_toggle(ui, toolbar);
-            let mapped: Vec<_> = state
-                .mappings
-                .iter()
-                .filter(|m| m.active)
-                .map(|m| m.cid)
-                .collect();
             let selected = self
                 .hovered_row
                 .or(self.selected_cid.filter(|_| self.editing));
-            let (clicked, over) =
-                crate::device_art::stage(ui, art, &controls, selected, &mapped, self.show_labels);
+            let (clicked, over) = crate::device_art::stage(
+                ui,
+                art,
+                controls,
+                selected,
+                &snapshot.active_cids,
+                self.show_labels,
+            );
             hovered = over;
             if let Some(cid) = clicked {
                 if !self.editing || self.selected_cid != Some(cid) {
@@ -288,7 +298,7 @@ impl LogiApp {
                 .max_rect(layout.inspector)
                 .layout(Layout::top_down(Align::Min)),
         );
-        let row = self.inspector(&mut panel, state, &controls, hovered);
+        let row = self.inspector(&mut panel, snapshot, hovered);
         if row != self.hovered_row {
             self.hovered_row = row;
             ui.ctx().request_repaint();

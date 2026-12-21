@@ -20,12 +20,14 @@ This is an independent, unofficial project. It does not include telemetry, accou
 
 ButtonWeave needs macOS Input Monitoring to communicate with the mouse and Accessibility permission to send configured keyboard or mouse events. macOS may ask you to add the app manually under **System Settings → Privacy & Security**.
 
+If a mapping needs Accessibility, ButtonWeave saves it and leaves the control in its native mode until permission is available. Setting only one thumb-wheel direction also needs Accessibility because the app must recreate horizontal scrolling in the other direction.
+
 ## Build from source
 
 Requirements: macOS, Rust, and Xcode Command Line Tools (`clang`, `codesign`, and `sips`). The first build needs access to the configured Rust crate registry.
 
 ```bash
-cargo test --bin buttonweave
+cargo test --locked --all-targets
 scripts/build-app.sh
 ```
 
@@ -35,7 +37,9 @@ The app bundle is created at `dist/ButtonWeave.app` and ad-hoc signed for local 
 
 Mappings are stored locally in `~/Library/Application Support/LogiMouseRust/config.json`. The existing directory and macOS bundle identifier are retained to preserve settings and permissions for current installations. ButtonWeave does not upload configuration or collect input history.
 
-The official Logi Options+ app may compete for access to the same device interface. If mappings stop responding, quit the other app and reconnect the mouse.
+If the configuration is unreadable or uses an unsupported version, ButtonWeave preserves the file and pauses mapping changes. Back up the file, repair it or restore a compatible copy, then restart ButtonWeave.
+
+The official Logi Options+ app may compete for access to the same device interface. If mappings stop responding, quit the other app and click Refresh to recheck the mouse. Reconnect the mouse if necessary.
 
 ## Trademark notice
 

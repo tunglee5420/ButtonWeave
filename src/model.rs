@@ -80,9 +80,10 @@ pub struct MappingRecord {
     /// A double-only mapping stores a no-op placeholder in `action`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub double_only: bool,
-    #[serde(default)]
+    // Read legacy files, but never reuse a previous session's device settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_mapping_flags: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_mapped_to: Option<u16>,
 }
 
@@ -96,7 +97,7 @@ pub struct PersistedConfig {
     pub launch_at_login: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BatteryView {
     pub percent: Option<u8>,
@@ -147,7 +148,7 @@ pub struct DeviceView {
     pub controls: Vec<ControlView>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionView {
     /// 0 = granted, 1 = denied, 2 = unknown (IOHIDAccessType)

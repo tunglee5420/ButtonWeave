@@ -3,6 +3,7 @@ use eframe::egui::{
     Margin, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextStyle, Vec2, Visuals,
 };
 use std::borrow::Cow;
+use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::sync::Arc;
 
@@ -202,21 +203,21 @@ pub fn setup(ctx: &Context) {
     let mut visuals = Visuals::light();
     visuals.panel_fill = BG;
     visuals.window_fill = CARD;
-    visuals.window_stroke = Stroke::new(1.0, LINE_STRONG);
+    visuals.window_stroke = Stroke::new(1.0_f32, LINE_STRONG);
     visuals.override_text_color = Some(TEXT);
     visuals.extreme_bg_color = FIELD;
     visuals.faint_bg_color = CARD;
     visuals.selection.bg_fill = accent_a(75);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SOFT);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_SOFT);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
     visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
     visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
     visuals.widgets.active.bg_fill = accent_a(42);
     visuals.widgets.active.weak_bg_fill = accent_a(42);
     visuals.widgets.open.bg_fill = CARD_HOVER;
@@ -237,7 +238,7 @@ pub fn setup(ctx: &Context) {
 pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, LINE))
+        .stroke(Stroke::new(1.0_f32, LINE))
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::same(18))
         .shadow(egui::epaint::Shadow {
@@ -347,7 +348,7 @@ pub fn icon(painter: &Painter, rect: Rect, which: Icon, color: Color32, width: f
         }
         Icon::Lock => {
             rrect(4.5, 10.0, 19.5, 21.0, 5, Color32::TRANSPARENT);
-            draw_arc(painter, p(12.0, 10.0), 4.0 * s, 3.14, 6.28, 16, stroke);
+            draw_arc(painter, p(12.0, 10.0), 4.0 * s, PI, TAU, 16, stroke);
             line(&[(8.0, 10.0), (8.0, 8.5)]);
             line(&[(16.0, 10.0), (16.0, 8.5)]);
         }
@@ -415,10 +416,10 @@ pub fn icon(painter: &Painter, rect: Rect, which: Icon, color: Color32, width: f
             ]);
         }
         Icon::Command => {
-            draw_arc(painter, p(7.0, 7.0), 2.8 * s, 0.0, 6.283, 20, stroke);
-            draw_arc(painter, p(17.0, 7.0), 2.8 * s, 0.0, 6.283, 20, stroke);
-            draw_arc(painter, p(7.0, 17.0), 2.8 * s, 0.0, 6.283, 20, stroke);
-            draw_arc(painter, p(17.0, 17.0), 2.8 * s, 0.0, 6.283, 20, stroke);
+            draw_arc(painter, p(7.0, 7.0), 2.8 * s, 0.0, TAU, 20, stroke);
+            draw_arc(painter, p(17.0, 7.0), 2.8 * s, 0.0, TAU, 20, stroke);
+            draw_arc(painter, p(7.0, 17.0), 2.8 * s, 0.0, TAU, 20, stroke);
+            draw_arc(painter, p(17.0, 17.0), 2.8 * s, 0.0, TAU, 20, stroke);
             line(&[(7.0, 9.8), (7.0, 14.2)]);
             line(&[(17.0, 9.8), (17.0, 14.2)]);
             line(&[(9.8, 7.0), (14.2, 7.0)]);
@@ -514,7 +515,7 @@ pub fn draw_arc(
 pub fn ellipse_stroke(painter: &Painter, center: Pos2, rx: f32, ry: f32, stroke: Stroke, n: usize) {
     let pts: Vec<Pos2> = (0..=n)
         .map(|i| {
-            let a = std::f32::consts::TAU * i as f32 / n as f32;
+            let a = TAU * i as f32 / n as f32;
             center + Vec2::new(a.cos() * rx, a.sin() * ry)
         })
         .collect();
@@ -524,7 +525,7 @@ pub fn ellipse_stroke(painter: &Painter, center: Pos2, rx: f32, ry: f32, stroke:
 pub fn ellipses_fill(painter: &Painter, center: Pos2, rx: f32, ry: f32, fill: Color32) {
     let pts: Vec<Pos2> = (0..32)
         .map(|i| {
-            let a = std::f32::consts::TAU * i as f32 / 32.0;
+            let a = TAU * i as f32 / 32.0;
             center + Vec2::new(a.cos() * rx, a.sin() * ry)
         })
         .collect();
