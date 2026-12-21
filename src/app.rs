@@ -14,6 +14,7 @@ use eframe::egui::{
     Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit,
     Ui, Vec2,
 };
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,21 @@ struct Draft {
 }
 
 impl Draft {
+    fn for_control(cid: u16, action: Option<&Action>) -> Self {
+        let mut draft = Self::from_action(action);
+        // The wheel's unassigned direction scrolls horizontally, including
+        // immediately after clearing the mapping in the current editor.
+        if action.is_none() && engine::is_thumb_cid(cid) {
+            draft.kind = DraftKind::Scroll;
+            draft.scroll_direction = if cid == engine::CID_THUMB_UP {
+                ScrollDirection::Left
+            } else {
+                ScrollDirection::Right
+            };
+        }
+        draft
+    }
+
     fn from_action(action: Option<&Action>) -> Self {
         let mut d = Draft {
             kind: DraftKind::Keystroke,
@@ -83,6 +99,14 @@ impl Draft {
             }
         }
         d
+    }
+
+    fn is_complete(&self) -> bool {
+        match self.kind {
+            DraftKind::Keystroke => self.code.is_some(),
+            DraftKind::OpenApp | DraftKind::OpenUrl => !self.target.trim().is_empty(),
+            _ => true,
+        }
     }
 
     fn action(&self) -> Option<Action> {
@@ -136,12 +160,42 @@ struct Toast {
     until: Instant,
 }
 
+// Build the control lists once per backend update. A frame only needs to
+// retain the snapshot while the editor mutates its draft and selection.
+struct UiSnapshot {
+    state: AppStateView,
+    controls: Vec<ControlView>,
+    active_cids: Vec<u16>,
+}
+
+impl UiSnapshot {
+    fn new(mut state: AppStateView) -> Self {
+        if let Some(device) = &mut state.device {
+            device
+                .controls
+                .sort_by_key(|c| (slot_order(&c.slot), c.cid));
+        }
+        let controls = ordered_controls(&state);
+        let active_cids = state
+            .mappings
+            .iter()
+            .filter(|m| m.active)
+            .map(|m| m.cid)
+            .collect();
+        Self {
+            state,
+            controls,
+            active_cids,
+        }
+    }
+}
+
 pub struct LogiApp {
     backend: Backend,
     tray: Option<Tray>,
     hidden: bool,
     quitting: bool,
-    state: Option<AppStateView>,
+    snapshot: Option<Rc<UiSnapshot>>,
     page: Page,
     selected_cid: Option<u16>,
     editing: bool,
@@ -174,7 +228,7 @@ impl LogiApp {
             hidden: background && tray.is_ok(),
             tray: tray.ok(),
             quitting: false,
-            state: None,
+            snapshot: None,
             page: Page::Buttons,
             selected_cid: None,
             editing: false,
@@ -252,33 +306,31 @@ impl LogiApp {
         });
     }
 
-    fn poll_backend(&mut self, ctx: &Context) {
-        let mut messages = Vec::new();
+    fn poll_backend(&mut self) {
         while let Some(msg) = self.backend.try_recv() {
-            messages.push(msg);
-        }
-        for msg in messages {
             match msg {
-                UiMessage::State(state) => self.apply_state(state),
+                UiMessage::State(state) => self.apply_state(*state),
                 UiMessage::Toast { kind, message } => self.set_toast(kind, message),
                 UiMessage::RefreshDone => self.refreshing = false,
                 UiMessage::BusyDone => self.busy = false,
             }
         }
-        if let Some(t) = &self.toast {
-            if Instant::now() >= t.until {
-                self.toast = None;
-            } else if !self.hidden {
-                ctx.request_repaint_after(Duration::from_millis(80));
-            }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.until)
+        {
+            self.toast = None;
         }
     }
 
-    fn apply_state(&mut self, next: AppStateView) {
+    fn apply_state(&mut self, state: AppStateView) {
+        let snapshot = UiSnapshot::new(state);
+        let next = &snapshot.state;
         if let Some(tray) = &self.tray {
             tray.set_login(next.settings.launch_at_login);
         }
-        let first = self.state.is_none();
+        let first = self.snapshot.is_none();
         let ready =
             next.connected && next.permissions.listen_granted && next.permissions.accessibility;
         let key = format!(
@@ -300,9 +352,10 @@ impl LogiApp {
 
         // Keep edits through background refreshes. Drop the draft if the
         // device disconnects or stops reporting the selected control.
-        if self.selected_cid.is_some_and(|cid| {
-            !next.connected || !ordered_controls(&next).iter().any(|c| c.cid == cid)
-        }) {
+        if self
+            .selected_cid
+            .is_some_and(|cid| !next.connected || !snapshot.controls.iter().any(|c| c.cid == cid))
+        {
             self.selected_cid = None;
             self.editing = false;
             self.capturing = false;
@@ -313,9 +366,9 @@ impl LogiApp {
         }
         if let Some(cid) = self.selected_cid {
             let previous = self
-                .state
+                .snapshot
                 .as_ref()
-                .and_then(|s| s.mappings.iter().find(|m| m.cid == cid));
+                .and_then(|s| s.state.mappings.iter().find(|m| m.cid == cid));
             let current = next.mappings.iter().find(|m| m.cid == cid);
             for (double, draft) in [
                 (self.double, &mut self.draft),
@@ -324,33 +377,23 @@ impl LogiApp {
                 if previous.and_then(|m| mapping_action(m, double)).is_some()
                     && current.and_then(|m| mapping_action(m, double)).is_none()
                 {
-                    *draft = Draft::from_action(None);
+                    *draft = Draft::for_control(cid, None);
                 }
             }
         }
-        self.state = Some(next);
+        self.snapshot = Some(Rc::new(snapshot));
     }
 
     fn select_control(&mut self, cid: u16) {
         let mapping = self
-            .state
+            .snapshot
             .as_ref()
-            .and_then(|s| s.mappings.iter().find(|m| m.cid == cid));
+            .and_then(|s| s.state.mappings.iter().find(|m| m.cid == cid));
         self.selected_cid = Some(cid);
         self.editing = true;
         self.double = false;
-        self.draft = Draft::from_action(mapping.and_then(|m| mapping_action(m, false)));
+        self.draft = Draft::for_control(cid, mapping.and_then(|m| mapping_action(m, false)));
         self.other_draft = Draft::from_action(mapping.and_then(|m| mapping_action(m, true)));
-        if mapping.is_none() && engine::is_thumb_cid(cid) {
-            // Unmapped thumb-wheel directions scroll natively; show the natural
-            // horizontal-scroll option as the starting choice in the editor.
-            self.draft.kind = DraftKind::Scroll;
-            self.draft.scroll_direction = if cid == engine::CID_THUMB_UP {
-                ScrollDirection::Left
-            } else {
-                ScrollDirection::Right
-            };
-        }
         self.capturing = false;
     }
 
@@ -367,15 +410,23 @@ impl LogiApp {
         }
 
         if let Some(capture) = self.key_capture.as_ref() {
-            if let Some(key) = capture.try_recv() {
-                if let Some(code) = actions::code_for_keycode(key.keycode) {
-                    self.draft.kind = DraftKind::Keystroke;
-                    self.draft.code = Some(code.to_string());
-                    self.draft.modifiers = modifiers_from_flags(key.flags);
-                    self.draft.target.clear();
+            let key = match capture.try_recv() {
+                Ok(Some(key)) => key,
+                Ok(None) => return,
+                Err(error) => {
                     self.capturing = false;
                     self.key_capture.take();
+                    self.set_toast("warn", error);
+                    return;
                 }
+            };
+            if let Some(code) = actions::code_for_keycode(key.keycode) {
+                self.draft.kind = DraftKind::Keystroke;
+                self.draft.code = Some(code.to_string());
+                self.draft.modifiers = modifiers_from_flags(key.flags);
+                self.draft.target.clear();
+                self.capturing = false;
+                self.key_capture.take();
             }
             return;
         }
@@ -441,9 +492,7 @@ impl LogiApp {
     }
 
     fn open_privacy(&mut self, kind: &str) {
-        if let Err(e) = permissions::open_privacy_settings(kind) {
-            self.set_toast("error", e);
-        }
+        self.backend.send(UiCommand::OpenPrivacy(kind.to_owned()));
     }
 
     fn refresh(&mut self) {
@@ -455,7 +504,7 @@ impl LogiApp {
 
     pub fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_window(ctx);
-        self.poll_backend(ctx);
+        self.poll_backend();
         if self.hidden || self.quitting {
             return;
         }
@@ -468,7 +517,7 @@ impl LogiApp {
         self.was_focused = focused;
         self.focus_seen = true;
 
-        let Some(state) = self.state.clone() else {
+        let Some(snapshot) = self.snapshot.as_ref().map(Rc::clone) else {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(BG))
                 .show(ctx, |ui| {
@@ -486,8 +535,8 @@ impl LogiApp {
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
-            .show(ctx, |ui| self.workspace(ui, &state));
-        self.modals_ui(ctx, &state);
+            .show(ctx, |ui| self.workspace(ui, &snapshot));
+        self.modals_ui(ctx, &snapshot.state);
         self.toast_ui(ctx);
 
         if !self.capturing {
@@ -531,7 +580,7 @@ fn ghost_button(ui: &mut Ui, text: &str, width: f32, enabled: bool) -> egui::Res
         enabled,
         Button::new(RichText::new(text).font(prop(12.5)).color(TEXT_SOFT))
             .fill(CARD)
-            .stroke(Stroke::new(1.0, LINE_STRONG))
+            .stroke(Stroke::new(1.0_f32, LINE_STRONG))
             .corner_radius(9),
     )
 }
@@ -540,7 +589,7 @@ fn soft_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
     ui.add(
         Button::new(RichText::new(text).font(prop(12.5)).color(ACCENT))
             .fill(accent_a(25))
-            .stroke(Stroke::new(1.0, accent_a(46)))
+            .stroke(Stroke::new(1.0_f32, accent_a(46)))
             .corner_radius(CornerRadius::same(9))
             .min_size(Vec2::new(width, 30.0)),
     )
@@ -551,7 +600,7 @@ fn danger_soft_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
         Button::new(RichText::new(text).font(prop(12.5)).color(DANGER))
             .fill(Color32::from_rgba_unmultiplied(255, 117, 107, 20))
             .stroke(Stroke::new(
-                1.0,
+                1.0_f32,
                 Color32::from_rgba_unmultiplied(255, 117, 107, 44),
             ))
             .corner_radius(CornerRadius::same(9))
@@ -570,7 +619,10 @@ fn choice_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
             TEXT_SOFT
         }))
         .fill(if active { accent_a(22) } else { FIELD })
-        .stroke(Stroke::new(1.0, if active { accent_a(90) } else { LINE }))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if active { accent_a(90) } else { LINE },
+        ))
         .corner_radius(8),
     )
 }
@@ -610,7 +662,8 @@ fn modifiers_from_flags(flags: u64) -> Vec<String> {
         (1 << 20, "meta"),
     ]
     .into_iter()
-    .filter_map(|(flag, name)| (flags & flag != 0).then(|| name.to_string()))
+    .filter(|(flag, _)| flags & flag != 0)
+    .map(|(_, name)| name.to_string())
     .collect()
 }
 
@@ -755,15 +808,18 @@ fn slot_order(slot: &str) -> u8 {
 }
 
 fn ordered_controls(state: &AppStateView) -> Vec<ControlView> {
-    let mut controls: Vec<ControlView> = state
-        .device
-        .as_ref()
-        .map(|d| d.controls.clone())
-        .unwrap_or_default();
     // The firmware's read-only virtual control (0x00D7) is not a physical
     // button the user can press; keep it in the Device-status HID++ inventory
     // but out of the clean 1–9 customization list.
-    controls.retain(|c| !c.virtual_key);
+    let Some(device) = &state.device else {
+        return Vec::new();
+    };
+    let mut controls: Vec<_> = device
+        .controls
+        .iter()
+        .filter(|c| !c.virtual_key)
+        .cloned()
+        .collect();
     // The side thumb wheel is a high-resolution axis (HID++ THUMB_WHEEL
     // 0x2150), not a button in REPROG_CONTROLS_V4. Present its two directions
     // as first-class, configurable controls after the firmware buttons.
@@ -793,8 +849,8 @@ fn ordered_controls(state: &AppStateView) -> Vec<ControlView> {
                 diverted: state.thumbwheel.diverted,
             });
         }
+        controls.sort_by_key(|c| (slot_order(&c.slot), c.cid));
     }
-    controls.sort_by_key(|c| (slot_order(&c.slot), c.cid));
     controls
 }
 
@@ -820,12 +876,17 @@ fn mapping_action(mapping: &MappingView, double: bool) -> Option<&Action> {
 }
 
 fn mapping_label(mapping: &MappingView) -> String {
-    match &mapping.double_action {
+    let label = match &mapping.double_action {
         Some(action) if mapping.single_configured => {
             format!("单击 {} · 双击 {}", mapping.action.label(), action.label())
         }
         Some(action) => format!("双击 {}", action.label()),
         None => mapping.action.label(),
+    };
+    if mapping.active {
+        label
+    } else {
+        format!("未生效 · {label}")
     }
 }
 
@@ -842,5 +903,53 @@ fn truncate_chars(s: &str, max: usize) -> String {
 impl eframe::App for LogiApp {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         LogiApp::update(self, ctx, frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_mapping_is_visible_even_in_a_truncated_label() {
+        let mut mapping = MappingView {
+            cid: 0x0053,
+            cid_hex: "0x0053".into(),
+            name: "后退侧键".into(),
+            role: String::new(),
+            slot: "back".into(),
+            action: Action::None,
+            double_action: Some(Action::OpenApp {
+                target: "Safari".into(),
+                label: String::new(),
+            }),
+            single_configured: false,
+            active: false,
+            error: Some("设备未确认映射".into()),
+        };
+        let label = mapping_label(&mapping);
+        assert!(truncate_chars(&label, 12).starts_with("未生效"));
+        assert!(label.contains("Safari"));
+        mapping.active = true;
+        mapping.error = None;
+        assert_eq!(mapping_label(&mapping), "双击 打开 Safari");
+    }
+
+    #[test]
+    fn cleared_wheel_drafts_use_the_native_scroll_direction() {
+        for (cid, expected) in [
+            (engine::CID_THUMB_UP, ScrollDirection::Left),
+            (engine::CID_THUMB_DOWN, ScrollDirection::Right),
+        ] {
+            let draft = Draft::for_control(cid, None);
+            assert!(draft.is_complete());
+            assert!(matches!(
+                draft.action(),
+                Some(Action::ScrollHorizontal { direction, .. }) if direction == expected
+            ));
+            let disabled = Draft::for_control(cid, Some(&Action::None));
+            assert_eq!(disabled.action(), Some(Action::None));
+        }
+        assert!(!Draft::for_control(0x0053, None).is_complete());
     }
 }

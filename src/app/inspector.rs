@@ -22,6 +22,14 @@ impl LogiApp {
                 // Thumb wheel directions are scroll axes: offer the natural
                 // horizontal-scroll action plus the same custom actions as buttons.
                 let is_thumb = engine::is_thumb_cid(c.cid);
+                let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
+                if let Some(inactive) = mapping.filter(|m| !m.active) {
+                    let reason = inactive
+                        .error
+                        .as_deref()
+                        .unwrap_or("已保存的映射尚未生效。");
+                    ui.label(RichText::new(reason).font(prop(11.0)).color(WARN));
+                }
                 if c.manageable && !is_thumb {
                     ui.columns(2, |cols| {
                         for (col, (double, label)) in
@@ -42,10 +50,8 @@ impl LogiApp {
                                 .font(prop(11.0))
                                 .color(MUTED),
                         );
-                    } else if let Some(mapping) = state
-                        .mappings
-                        .iter()
-                        .find(|m| m.cid == c.cid && m.double_action.is_some())
+                    } else if let Some(mapping) =
+                        mapping.filter(|m| m.active && m.double_action.is_some())
                     {
                         let hint = if mapping.single_configured {
                             "已设置双击，单击等待 300 毫秒后执行。"
@@ -57,8 +63,8 @@ impl LogiApp {
                     ui.separator();
                 }
                 let mut kind = self.draft.kind;
-                let kinds: Vec<(DraftKind, &str)> = if is_thumb {
-                    vec![
+                let kinds: &[(DraftKind, &str)] = if is_thumb {
+                    &[
                         (DraftKind::Scroll, "左右滚动"),
                         (DraftKind::Keystroke, "快捷键"),
                         (DraftKind::OpenApp, "打开应用"),
@@ -67,7 +73,7 @@ impl LogiApp {
                         (DraftKind::None, "无操作"),
                     ]
                 } else {
-                    vec![
+                    &[
                         (DraftKind::Keystroke, "快捷键"),
                         (DraftKind::OpenApp, "打开应用"),
                         (DraftKind::OpenUrl, "打开网址"),
@@ -263,12 +269,22 @@ impl LogiApp {
                             .color(WARN),
                         );
                     }
+                } else if is_thumb
+                    && (!state.permissions.accessibility || !state.permissions.post_events)
+                    && !state
+                        .mappings
+                        .iter()
+                        .any(|m| engine::is_thumb_cid(m.cid) && m.cid != c.cid)
+                {
+                    ui.label(
+                        RichText::new("单独设置此方向时，另一方向的默认滚动需要辅助功能权限。")
+                            .size(11.0)
+                            .color(WARN),
+                    );
                 }
                 ui.horizontal(|ui| {
-                    let enabled = !self.busy
-                        && !self.capturing
-                        && c.manageable
-                        && self.draft.action().is_some();
+                    let enabled =
+                        !self.busy && !self.capturing && c.manageable && self.draft.is_complete();
                     // A simulated double click here would click the test button itself.
                     if kind != DraftKind::DoubleClick {
                         test = ghost_button(ui, "测试", 68.0, enabled).clicked();
@@ -302,16 +318,17 @@ impl LogiApp {
     pub(super) fn inspector(
         &mut self,
         ui: &mut Ui,
-        state: &AppStateView,
-        controls: &[ControlView],
+        snapshot: &UiSnapshot,
         hovered_cid: Option<u16>,
     ) -> Option<u16> {
+        let state = &snapshot.state;
+        let controls = &snapshot.controls;
         let rect = ui.max_rect();
         ui.painter().rect(
             rect,
             CornerRadius::same(18),
             CARD,
-            Stroke::new(1.0, LINE),
+            Stroke::new(1.0_f32, LINE),
             StrokeKind::Inside,
         );
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(20.0)));
@@ -336,11 +353,14 @@ impl LogiApp {
             inner.horizontal(|ui| {
                 ui.label(RichText::new("按键与滚轮").size(18.0).strong().color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("已自定义 {} 项", state.mappings.len()))
-                            .size(12.0)
-                            .color(MUTED),
-                    );
+                    let count = state.mappings.len();
+                    let active = snapshot.active_cids.len();
+                    let (title, color) = if active < count {
+                        (format!("已生效 {active}/{count} 项"), WARN)
+                    } else {
+                        (format!("已自定义 {count} 项"), MUTED)
+                    };
+                    ui.label(RichText::new(title).size(12.0).color(color));
                 });
             });
             inner.add_space(12.0);
@@ -394,16 +414,22 @@ impl LogiApp {
                             pos2(name.right() + 10.0, r.top()),
                             pos2(r.right() - 25.0, r.bottom()),
                         );
-                        let color = if mapping.is_some() { ACCENT } else { MUTED };
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            label.clone(),
-                            prop(12.0),
-                            color,
-                        );
+                        let color = match mapping {
+                            Some(m) if !m.active => WARN,
+                            Some(_) => ACCENT,
+                            None => MUTED,
+                        };
+                        let mut job =
+                            egui::text::LayoutJob::simple_singleline(label, prop(12.0), color);
                         job.wrap = egui::text::TextWrapping::truncate_at_width(value.width());
                         let galley = p.layout_job(job);
-                        if galley.elided {
-                            response.clone().on_hover_text(label);
+                        if let Some(error) = mapping.and_then(|m| m.error.as_deref()) {
+                            response.clone().on_hover_ui(|ui| {
+                                ui.label(galley.text());
+                                ui.label(error);
+                            });
+                        } else if galley.elided {
+                            response.clone().on_hover_text(galley.text());
                         }
                         p.galley(
                             value.right_center()
@@ -427,7 +453,7 @@ impl LogiApp {
                                     pos2(r.left() + 38.0, r.bottom()),
                                     pos2(r.right(), r.bottom()),
                                 ],
-                                Stroke::new(0.5, LINE),
+                                Stroke::new(0.5_f32, LINE),
                             );
                         }
                     }
@@ -437,7 +463,7 @@ impl LogiApp {
             let button = |label: &str| {
                 Button::new(RichText::new(label).font(prop(12.0)).color(TEXT_SOFT))
                     .fill(FIELD)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(8)
             };
             let mapping = state.mappings.iter().find(|m| m.cid == c.cid);
@@ -487,7 +513,7 @@ impl LogiApp {
                         double: self.double,
                     });
                 } else {
-                    self.draft = Draft::from_action(None);
+                    self.draft = Draft::for_control(c.cid, None);
                 }
             }
             inner.add_space(4.0);

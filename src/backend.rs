@@ -13,12 +13,13 @@ pub enum UiCommand {
     ClearMapping { cid: u16, double: bool },
     RestoreDefaults,
     SetLaunchAtLogin(bool),
+    OpenPrivacy(String),
     TestAction(Action),
     Shutdown,
 }
 
 pub enum UiMessage {
-    State(AppStateView),
+    State(Box<AppStateView>),
     Toast { kind: &'static str, message: String },
     BusyDone,
     RefreshDone,
@@ -68,7 +69,7 @@ impl Drop for Backend {
 }
 
 fn send_state(engine: &mut Engine, tx: &Sender<UiMessage>) {
-    let _ = tx.send(UiMessage::State(engine.view()));
+    let _ = tx.send(UiMessage::State(Box::new(engine.view())));
 }
 
 fn toast(tx: &Sender<UiMessage>, kind: &'static str, message: impl Into<String>) {
@@ -85,6 +86,9 @@ fn ui_interactive(ctx: &eframe::egui::Context) -> bool {
 fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe::egui::Context) {
     let mut engine = Engine::new();
     send_state(&mut engine, &tx);
+    if let Some(error) = engine.config_error() {
+        toast(&tx, "error", error);
+    }
     let mut last_periodic = Instant::now();
 
     loop {
@@ -107,15 +111,19 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                             ("error", "当前应用还未获得输入监控权限。若开关已打开，请退出并重新打开应用。")
                         } else if !view.connected {
                             ("error", view.notice.as_deref().unwrap_or("未连接鼠标，请检查蓝牙连接"))
-                        } else if !view.permissions.accessibility {
+                        } else if let Some(error) = engine.refresh_error() {
+                            ("warn", error)
+                        } else if !view.permissions.accessibility || !view.permissions.post_events {
                             ("info", "鼠标已连接，发送快捷键还需辅助功能权限")
+                        } else if let Some(mapping) = view.mappings.iter().find(|m| !m.active) {
+                            ("warn", mapping.error.as_deref().unwrap_or("部分按键映射未生效"))
                         } else if view.device.as_ref().is_some_and(|d| d.battery.percent.is_none()) {
                             ("info", "鼠标已连接，暂时无法读取电量")
                         } else {
                             ("success", "已刷新设备和权限状态")
                         };
                         toast(&tx, kind, message);
-                        let _ = tx.send(UiMessage::State(view));
+                        let _ = tx.send(UiMessage::State(Box::new(view)));
                         let _ = tx.send(UiMessage::RefreshDone);
                     }
                     UiCommand::SetMapping { cid, action, double } => {
@@ -123,9 +131,15 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                         let name = engine::control_meta(cid).0;
                         let result = engine.set_mapping(cid, action, double);
                         let trigger = if double { "双击" } else if engine::is_thumb_cid(cid) { "" } else { "单击" };
-                        send_state(&mut engine, &tx);
+                        let view = engine.view();
+                        let inactive = view.mappings.iter().find(|m| m.cid == cid && !m.active)
+                            .and_then(|m| m.error.clone());
+                        let _ = tx.send(UiMessage::State(Box::new(view)));
                         match result {
-                            Ok(()) => toast(&tx, "success", format!("{name}{trigger}已映射为 {label}")),
+                            Ok(()) => match inactive {
+                                Some(reason) => toast(&tx, "warn", format!("映射已保存，{reason}")),
+                                None => toast(&tx, "success", format!("{name}{trigger}已映射为 {label}")),
+                            },
                             Err(e) => toast(&tx, "error", e),
                         }
                         let _ = tx.send(UiMessage::BusyDone);
@@ -134,7 +148,7 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                         let result = engine.clear_mapping(cid, double);
                         let view = engine.view();
                         let notice = view.notice.clone();
-                        let _ = tx.send(UiMessage::State(view));
+                        let _ = tx.send(UiMessage::State(Box::new(view)));
                         match result {
                             Ok(()) => toast(&tx, "success", notice.unwrap_or_else(|| "已清除映射".into())),
                             Err(e) => toast(&tx, "error", e),
@@ -145,7 +159,7 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                         let result = engine.restore_defaults();
                         let view = engine.view();
                         let notice = view.notice.clone();
-                        let _ = tx.send(UiMessage::State(view));
+                        let _ = tx.send(UiMessage::State(Box::new(view)));
                         match result {
                             Ok(()) => toast(&tx, "success", notice.unwrap_or_else(|| "已恢复默认".to_string())),
                             Err(e) => toast(&tx, "error", e),
@@ -156,7 +170,7 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                         let result = engine.set_launch_at_login(enabled);
                         let view = engine.view();
                         let notice = view.notice.clone();
-                        let _ = tx.send(UiMessage::State(view));
+                        let _ = tx.send(UiMessage::State(Box::new(view)));
                         match result {
                             Ok(()) => toast(
                                 &tx,
@@ -164,6 +178,11 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                                 notice.unwrap_or_else(|| if enabled { "已开启登录时启动" } else { "已关闭登录时启动" }.to_string()),
                             ),
                             Err(e) => toast(&tx, "error", e),
+                        }
+                    }
+                    UiCommand::OpenPrivacy(kind) => {
+                        if let Err(e) = crate::permissions::open_privacy_settings(&kind) {
+                            toast(&tx, "error", e);
                         }
                     }
                     UiCommand::TestAction(action) => match engine.test_action(action) {
@@ -182,7 +201,7 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                     // while the window is actually in front. Forcing a repaint in
                     // the background made macOS reallocate ~49 MB of GPU buffers
                     // every 1.9 s just to draw a window nobody is looking at.
-                    if ui_interactive(&ctx) {
+                    if ui_interactive(&ctx) && engine.needs_view_update() {
                         send_state(&mut engine, &tx);
                         ctx.request_repaint();
                     }

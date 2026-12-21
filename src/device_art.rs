@@ -128,13 +128,14 @@ pub fn stage(
         } else {
             Color32::from_rgb(148, 155, 177)
         };
-        let stroke = Stroke::new(if active { 2.0 } else { 1.25 }, line);
+        let width: f32 = if active { 2.0 } else { 1.25 };
+        let stroke = Stroke::new(width, line);
         p.add(egui::Shape::line(vec![tip, elbow, anchor], stroke));
         p.circle(
             tip,
             if active { 5.0 } else { 3.8 },
             if active || bound { ACCENT } else { TEXT },
-            Stroke::new(1.6, CARD),
+            Stroke::new(1.6_f32, CARD),
         );
         if active {
             p.circle_filled(anchor, 22.0, accent_a(34));
@@ -143,7 +144,7 @@ pub fn stage(
             anchor,
             15.0,
             if active || bound { ACCENT } else { CARD },
-            Stroke::new(1.25, if active || bound { ACCENT } else { LINE_STRONG }),
+            Stroke::new(1.25_f32, if active || bound { ACCENT } else { LINE_STRONG }),
         );
         let fg = if active || bound {
             CARD

@@ -1,5 +1,7 @@
 #[path = "../src/hidpp.rs"]
 mod hidpp;
+#[path = "../src/iohid.rs"]
+mod iohid;
 
 use hidpp::{DeviceSession, Hidpp};
 use std::time::Duration;

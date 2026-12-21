@@ -1,6 +1,5 @@
 use crate::model::PermissionView;
 use std::ffi::{c_char, c_void};
-use std::process::Command;
 
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
@@ -48,13 +47,17 @@ pub fn accessibility_granted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+pub fn post_events_granted() -> bool {
+    unsafe { CGPreflightPostEventAccess() }
+}
+
 pub fn snapshot() -> PermissionView {
     let access = listen_access_raw();
     PermissionView {
         listen_access: access,
         listen_granted: access == 0,
         accessibility: accessibility_granted(),
-        post_events: unsafe { CGPreflightPostEventAccess() },
+        post_events: post_events_granted(),
     }
 }
 
@@ -109,10 +112,6 @@ pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
         "bluetooth" => "x-apple.systempreferences:com.apple.BluetoothSettings",
         _ => return Err("未知的设置页面".to_string()),
     };
-    Command::new("/usr/bin/open")
-        .arg(url)
-        .spawn()
-        .map_err(|e| format!("无法打开系统设置：{e}"))?;
-    Ok(())
+    crate::actions::run_open(&[url]).map_err(|e| format!("无法打开系统设置：{e}"))
 }
 
