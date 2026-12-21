@@ -4,6 +4,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+const ENGINE_REFRESH_INTERVAL: Duration = Duration::from_millis(1900);
+
 pub enum UiCommand {
     Refresh,
     ManualRefresh,
@@ -86,7 +88,8 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
     let mut last_periodic = Instant::now();
 
     loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(320)) {
+        let until_refresh = ENGINE_REFRESH_INTERVAL.saturating_sub(last_periodic.elapsed());
+        match cmd_rx.recv_timeout(until_refresh) {
             Ok(UiCommand::Shutdown) => {
                 engine.release_device();
                 break;
@@ -173,7 +176,7 @@ fn backend_main(cmd_rx: Receiver<UiCommand>, tx: Sender<UiMessage>, ctx: eframe:
                 ctx.request_repaint();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_periodic.elapsed() >= Duration::from_millis(1900) {
+                if last_periodic.elapsed() >= ENGINE_REFRESH_INTERVAL {
                     engine.refresh(false);
                     // Keep the HID connection and battery fresh, but only render
                     // while the window is actually in front. Forcing a repaint in
